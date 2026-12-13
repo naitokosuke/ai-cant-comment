@@ -1,6 +1,6 @@
 import os, pty, re, subprocess, sys, tempfile, time
 
-BIN = sys.argv[1]
+BIN = os.path.abspath(sys.argv[1])
 env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
 repo = tempfile.mkdtemp()
 env["AI_CANT_COMMENT_STATE_DIR"] = tempfile.mkdtemp()
