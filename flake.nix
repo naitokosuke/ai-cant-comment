@@ -1,0 +1,59 @@
+{
+  description = "Statically forbid code comments that AI coding agents add unless a human allows them";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      inherit (nixpkgs) lib;
+      systems = [
+        "aarch64-darwin"
+        "x86_64-darwin"
+        "aarch64-linux"
+        "x86_64-linux"
+      ];
+      forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      module = import ./nix/home-manager.nix self;
+    in
+    {
+      packages = forAllSystems (pkgs: {
+        ai-cant-comment = pkgs.callPackage ./nix/package.nix { };
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.ai-cant-comment;
+      });
+
+      overlays.default = final: _prev: {
+        ai-cant-comment = final.callPackage ./nix/package.nix { };
+      };
+
+      homeModules.default = module;
+      homeManagerModules.default = module;
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          generated = import ./nix/generated.nix {
+            inherit lib;
+            exe = lib.getExe package;
+          };
+        in
+        {
+          inherit package;
+          nix-matches-cli = pkgs.runCommand "ai-cant-comment-nix-matches-cli" { nativeBuildInputs = [ package ]; } ''
+            ai-cant-comment print hook-names > names
+            printf '%s\n' ${lib.escapeShellArgs generated.hookNames} > expected
+            diff -u names expected
+            ai-cant-comment print claude-settings --command ${lib.getExe package} > cli.json
+            cat > nix.json <<'JSON'
+            ${builtins.toJSON { inherit (generated) hooks; }}
+            JSON
+            ${lib.getExe pkgs.python3} -c 'import json,sys; a=json.load(open("cli.json")); b=json.load(open("nix.json")); sys.exit(0 if a==b else "claude hooks differ")'
+            touch $out
+          '';
+        }
+      );
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
+    };
+}
