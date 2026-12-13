@@ -1,0 +1,30 @@
+name: ai-cant-comment
+description: Fail a pull request that adds code comments no human approved
+branding:
+  icon: slash
+  color: gray-dark
+inputs:
+  base:
+    description: Branch to compare against (defaults to the pull request's base branch)
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Cache ai-cant-comment
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/ai-cant-comment
+        key: ai-cant-comment-${{ runner.os }}-${{ runner.arch }}-${{ github.action_ref }}-0.1.0
+    - name: Build ai-cant-comment
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install --locked --path "${{ github.action_path }}" --root "${{ runner.temp }}/ai-cant-comment"
+    - name: Check for new comments
+      shell: bash
+      env:
+        AI_CANT_COMMENT_BASE: ${{ inputs.base || github.base_ref }}
+      run: |
+        git fetch --no-tags --quiet origin "$AI_CANT_COMMENT_BASE" || true
+        "${{ runner.temp }}/ai-cant-comment/bin/ai-cant-comment" check --base "origin/$AI_CANT_COMMENT_BASE" --format github
