@@ -377,6 +377,21 @@ Six of them are about dotfiles: how global and repository settings layer (protec
 
 The Nix flake also checks that the hook definitions in `nix/generated.nix` match what the CLI prints (`nix flake check`).
 
+## Code quality
+
+The code is held to strict, machine-checked rules:
+
+- **Lints:** Clippy's `all` and `pedantic` groups are errors, plus a set of `restriction` lints (no `unwrap`, `expect`, `panic!`, `todo!` or `dbg!` outside tests; every `allow` needs a reason). `unsafe` code is forbidden. The full list is the `[lints]` table in `Cargo.toml`. The one exception is `struct_excessive_bools`, because two structs mirror on/off settings from the config file and the command line.
+- **Formatting:** `rustfmt` (`rustfmt.toml`) and `nixfmt` for the Nix files.
+- **CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy -- -D warnings`, the tests, the pseudo-terminal test, `nix flake check`, and on pull requests ai-cant-comment itself, checking the changes against the base branch. The Rust toolchain is pinned so that new lints arrive with a deliberate upgrade.
+- **Nix:** `nix flake check` runs Clippy, `rustfmt --check` and `nixfmt --check` as well as the build and tests.
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+nix flake check
+```
+
 ## Prior art
 
 - **ESLint `no-warning-comments` / `no-inline-comments`, Ruff `ERA001`** and similar rules: they catch some patterns in one language each, can't tell whether a comment is new, and have no human-only way to allow one.

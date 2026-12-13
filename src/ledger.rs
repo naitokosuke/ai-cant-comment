@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const HEADER: &str = "# ai-cant-comment ledger: comments a human approved. Managed by `ai-cant-comment`; do not let agents edit this file.";
@@ -15,7 +16,10 @@ pub fn fingerprint(rel: &Path, normalized_text: &str) -> String {
     h.update([0u8]);
     h.update(normalized_text.as_bytes());
     let d = h.finalize();
-    d.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    d.iter().take(8).fold(String::new(), |mut s, b| {
+        _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 pub fn preview(text: &str, max: usize) -> String {
@@ -39,33 +43,44 @@ impl Ledger {
     pub fn load(path: &Path) -> Result<Ledger> {
         let mut entries = BTreeMap::new();
         if path.is_file() {
-            let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
             for line in text.lines() {
                 if line.starts_with('#') || line.trim().is_empty() {
                     continue;
                 }
                 let mut parts = line.splitn(3, '\t');
-                let (Some(hash), Some(file)) = (parts.next(), parts.next()) else { continue };
-                let pv = parts.next().unwrap_or("").to_string();
-                entries.insert((file.to_string(), hash.to_string()), pv);
+                let (Some(hash), Some(file)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                let pv = parts.next().unwrap_or("").to_owned();
+                entries.insert((file.to_owned(), hash.to_owned()), pv);
             }
         }
-        Ok(Ledger { path: path.to_path_buf(), entries })
+        Ok(Ledger {
+            path: path.to_path_buf(),
+            entries,
+        })
     }
 
     pub fn contains(&self, rel: &Path, hash: &str) -> bool {
-        self.entries.contains_key(&(path_key(rel), hash.to_string()))
+        self.entries.contains_key(&(path_key(rel), hash.to_owned()))
     }
 
     pub fn add(&mut self, rel: &Path, hash: &str, text: &str) -> bool {
-        self.entries.insert((path_key(rel), hash.to_string()), preview(text, 80).replace('\t', " ")).is_none()
+        self.entries
+            .insert(
+                (path_key(rel), hash.to_owned()),
+                preview(text, 80).replace('\t', " "),
+            )
+            .is_none()
     }
 
     pub fn save(&self) -> Result<()> {
         let mut out = String::from(HEADER);
         out.push('\n');
         for ((file, hash), pv) in &self.entries {
-            out.push_str(&format!("{hash}\t{file}\t{pv}\n"));
+            _ = writeln!(out, "{hash}\t{file}\t{pv}");
         }
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).ok();

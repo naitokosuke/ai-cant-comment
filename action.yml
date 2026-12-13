@@ -16,7 +16,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ runner.temp }}/ai-cant-comment
-        key: ai-cant-comment-${{ runner.os }}-${{ runner.arch }}-${{ github.action_ref }}-0.1.0
+        key: ai-cant-comment-${{ runner.os }}-${{ runner.arch }}-${{ github.action_ref || github.sha }}-0.1.0
     - name: Build ai-cant-comment
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash

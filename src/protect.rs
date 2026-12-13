@@ -28,7 +28,7 @@ pub fn global_hooks_path() -> Option<PathBuf> {
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if !out.status.success() || v.is_empty() {
         return None;
     }
@@ -82,16 +82,34 @@ pub fn with_real_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 pub fn global_target(raw: &Path, real: &Path) -> Option<PathBuf> {
-    targets().into_iter().find(|t| raw.starts_with(t) || real.starts_with(t))
+    targets()
+        .into_iter()
+        .find(|t| raw.starts_with(t) || real.starts_with(t))
 }
 
-const GITCONFIG_NAMES: &[&str] = &[".gitconfig", "dot_gitconfig", "dot_gitconfig.tmpl", "gitconfig", "private_dot_gitconfig", "private_dot_gitconfig.tmpl"];
+const GITCONFIG_NAMES: &[&str] = &[
+    ".gitconfig",
+    "dot_gitconfig",
+    "dot_gitconfig.tmpl",
+    "gitconfig",
+    "private_dot_gitconfig",
+    "private_dot_gitconfig.tmpl",
+];
 
 pub fn is_gitconfig(raw: &Path, real: &Path) -> bool {
     let by_name = |p: &Path| {
-        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let parent = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        GITCONFIG_NAMES.contains(&name.as_str()) || ((name == "config" || name == "config.tmpl") && (parent == "git" || parent == "private_git"))
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parent = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        GITCONFIG_NAMES.contains(&name.as_str())
+            || ((name == "config" || name == "config.tmpl")
+                && (parent == "git" || parent == "private_git"))
     };
     if by_name(raw) || by_name(real) {
         return true;
@@ -106,18 +124,30 @@ pub fn gitconfig_sensitive(text: &str) -> Vec<String> {
     for line in text.lines() {
         let mut l = line.trim();
         if l.starts_with('[') {
-            section = l.trim_start_matches('[').split(']').next().unwrap_or("").trim().to_lowercase();
+            section = l
+                .trim_start_matches('[')
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
             if section.starts_with("include") {
                 out.push(format!("[{section}]"));
             }
-            l = l.split_once(']').map(|(_, r)| r.trim()).unwrap_or("");
+            l = l.split_once(']').map_or("", |(_, r)| r.trim());
             if l.is_empty() {
                 continue;
             }
         }
         let key = l.split('=').next().unwrap_or("").trim().to_lowercase();
         if key == "hookspath" || (section.starts_with("include") && key == "path") {
-            out.push(format!("{section}.{}", l.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()));
+            out.push(format!(
+                "{section}.{}",
+                l.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+            ));
         }
         if l.to_lowercase().contains("hookspath") && key != "hookspath" {
             out.push(l.to_lowercase());

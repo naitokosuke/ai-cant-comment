@@ -18,13 +18,21 @@ pub fn remove_comments(lang: Lang, src: &str, targets: &[&Finding]) -> String {
             s = js;
             e = je;
         }
-        let line_start = src[..s].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let line_end = src[e..].find('\n').map(|i| e + i).unwrap_or(src.len());
+        let line_start = src[..s].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = src[e..].find('\n').map_or(src.len(), |i| e + i);
         let before = &src[line_start..s];
         let after = &src[e..line_end];
         if replacement.is_none() && before.trim().is_empty() && after.trim().is_empty() {
-            let end_incl = if line_end < src.len() { line_end + 1 } else { line_end };
-            let start_adj = if end_incl == src.len() && line_start > 0 && line_end == src.len() { line_start - 1 } else { line_start };
+            let end_incl = if line_end < src.len() {
+                line_end + 1
+            } else {
+                line_end
+            };
+            let start_adj = if end_incl == src.len() && line_start > 0 && line_end == src.len() {
+                line_start - 1
+            } else {
+                line_start
+            };
             ranges.push((start_adj, end_incl, None));
         } else if replacement.is_none() && after.trim().is_empty() {
             let trimmed = before.trim_end();
@@ -77,14 +85,19 @@ fn docstring_is_only_statement(lang: Lang, src: &str, start: usize) -> bool {
     if lang != Lang::Python {
         return false;
     }
-    let comments = crate::extract::extract(lang, src).unwrap_or_default();
-    let Some(doc) = comments.iter().find(|c| c.start == start) else { return false };
+    let comments = crate::extract::extract(lang, src);
+    let Some(doc) = comments.iter().find(|c| c.start == start) else {
+        return false;
+    };
     let code_of = |ls: usize, le: usize| -> &str {
-        let cut = comments.iter().find(|c| c.start >= ls && c.start < le && c.kind != Kind::Docstring).map(|c| c.start).unwrap_or(le);
+        let cut = comments
+            .iter()
+            .find(|c| c.start >= ls && c.start < le && c.kind != Kind::Docstring)
+            .map_or(le, |c| c.start);
         src[ls..cut].trim_end()
     };
     let indent = |l: &str| l.len() - l.trim_start().len();
-    let doc_ls = src[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let doc_ls = src[..start].rfind('\n').map_or(0, |i| i + 1);
     let before = &src[doc_ls..start];
     let header_indent = if before.trim().is_empty() {
         let mut end = doc_ls;
@@ -93,7 +106,7 @@ fn docstring_is_only_statement(lang: Lang, src: &str, start: usize) -> bool {
                 return false;
             }
             let le = end - 1;
-            let ls = src[..le].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let ls = src[..le].rfind('\n').map_or(0, |i| i + 1);
             let code = code_of(ls, le);
             end = ls;
             if code.trim().is_empty() {
@@ -109,12 +122,14 @@ fn docstring_is_only_statement(lang: Lang, src: &str, start: usize) -> bool {
     } else {
         return false;
     };
-    let mut pos = src[doc.end..].find('\n').map(|i| doc.end + i + 1).unwrap_or(src.len());
+    let mut pos = src[doc.end..]
+        .find('\n')
+        .map_or(src.len(), |i| doc.end + i + 1);
     if !src[doc.end..pos].trim().is_empty() {
         return false;
     }
     while pos < src.len() {
-        let le = src[pos..].find('\n').map(|i| pos + i).unwrap_or(src.len());
+        let le = src[pos..].find('\n').map_or(src.len(), |i| pos + i);
         let code = code_of(pos, le);
         if !code.trim().is_empty() {
             return indent(code) <= header_indent;

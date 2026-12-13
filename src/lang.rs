@@ -84,7 +84,9 @@ impl Lang {
             Lang::Bash => &["sh", "bash", "zsh", "ksh", "bats"],
             Lang::C => &["c", "h"],
             Lang::CSharp => &["cs", "csx"],
-            Lang::Cpp => &["cc", "cpp", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "inl", "cu", "cuh"],
+            Lang::Cpp => &[
+                "cc", "cpp", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "inl", "cu", "cuh",
+            ],
             Lang::Css => &["css"],
             Lang::Go => &["go"],
             Lang::Hcl => &["tf", "tfvars", "hcl"],
@@ -127,10 +129,16 @@ impl Lang {
 
     pub fn from_extension(ext: &str) -> Option<Lang> {
         let e = ext.to_ascii_lowercase();
-        ALL.iter().copied().find(|l| l.extensions().contains(&e.as_str()))
+        ALL.iter()
+            .copied()
+            .find(|l| l.extensions().contains(&e.as_str()))
     }
 
-    pub fn detect(path: &Path, content: Option<&str>, overrides: &std::collections::BTreeMap<String, String>) -> Option<Lang> {
+    pub fn detect(
+        path: &Path,
+        content: Option<&str>,
+        overrides: &std::collections::BTreeMap<String, String>,
+    ) -> Option<Lang> {
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if let Some(l) = overrides.get(file_name).and_then(|n| Lang::from_name(n)) {
             return Some(l);
@@ -145,7 +153,9 @@ impl Lang {
             return None;
         }
         match file_name {
-            "Rakefile" | "Gemfile" | "Guardfile" | "Vagrantfile" | "Podfile" | "Brewfile" => return Some(Lang::Ruby),
+            "Rakefile" | "Gemfile" | "Guardfile" | "Vagrantfile" | "Podfile" | "Brewfile" => {
+                return Some(Lang::Ruby)
+            }
             ".bashrc" | ".bash_profile" | ".zshrc" | ".profile" => return Some(Lang::Bash),
             _ => {}
         }

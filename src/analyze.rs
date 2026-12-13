@@ -2,7 +2,6 @@ use crate::config::Config;
 use crate::extract::{self, Comment, Kind};
 use crate::lang::Lang;
 use crate::ledger::{self, Ledger};
-use anyhow::Result;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,18 +52,33 @@ pub fn detect_lang(cfg: &Config, rel: &Path, content: &str) -> Option<Lang> {
     Lang::detect(rel, Some(content), &cfg.raw.languages)
 }
 
-pub fn analyze(cfg: &Config, rel: &Path, old_src: Option<&str>, new_src: &str, ledger: &Ledger) -> Result<Vec<Finding>> {
-    if !cfg.enabled || !cfg.is_checked(rel) || new_src.len() > cfg.raw.max_file_bytes || new_src.contains('\0') {
-        return Ok(vec![]);
+pub fn analyze(
+    cfg: &Config,
+    rel: &Path,
+    old_src: Option<&str>,
+    new_src: &str,
+    ledger: &Ledger,
+) -> Vec<Finding> {
+    if !cfg.enabled
+        || !cfg.is_checked(rel)
+        || new_src.len() > cfg.raw.max_file_bytes
+        || new_src.contains('\0')
+    {
+        return vec![];
     }
-    let Some(lang) = detect_lang(cfg, rel, new_src) else { return Ok(vec![]) };
-    let new_comments = extract::extract(lang, new_src)?;
+    let Some(lang) = detect_lang(cfg, rel, new_src) else {
+        return vec![];
+    };
+    let new_comments = extract::extract(lang, new_src);
     let old_comments = match old_src {
-        Some(o) if !o.contains('\0') => extract::extract(lang, o)?,
+        Some(o) if !o.contains('\0') => extract::extract(lang, o),
         _ => vec![],
     };
     let added = diff_new(&old_comments, &new_comments);
-    Ok(added.into_iter().map(|c| classify(cfg, rel, lang, c, ledger)).collect())
+    added
+        .into_iter()
+        .map(|c| classify(cfg, rel, lang, c, ledger))
+        .collect()
 }
 
 pub fn classify(cfg: &Config, rel: &Path, lang: Lang, c: &Comment, ledger: &Ledger) -> Finding {
@@ -80,9 +94,15 @@ pub fn classify(cfg: &Config, rel: &Path, lang: Lang, c: &Comment, ledger: &Ledg
     } else {
         Status::Violation
     };
-    Finding { path: rel.to_path_buf(), lang: lang.name(), fingerprint: fp, comment: c.clone(), status }
+    Finding {
+        path: rel.to_path_buf(),
+        lang: lang.name(),
+        fingerprint: fp,
+        comment: c.clone(),
+        status,
+    }
 }
 
-pub fn all_comments(cfg: &Config, rel: &Path, src: &str, ledger: &Ledger) -> Result<Vec<Finding>> {
+pub fn all_comments(cfg: &Config, rel: &Path, src: &str, ledger: &Ledger) -> Vec<Finding> {
     analyze(cfg, rel, None, src, ledger)
 }

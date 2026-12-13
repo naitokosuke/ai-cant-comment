@@ -1,5 +1,4 @@
 use crate::lang::Lang;
-use anyhow::Result;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -84,19 +83,19 @@ pub fn strip_delimiters(text: &str) -> String {
         };
         out.push(l.trim());
     }
-    out.join("\n").trim().to_string()
+    out.join("\n").trim().to_owned()
 }
 
 fn clean_block_lines(s: &str) -> String {
     s.lines()
         .map(|l| {
             let l = l.trim();
-            l.strip_prefix('*').map(str::trim).unwrap_or(l)
+            l.strip_prefix('*').map_or(l, str::trim)
         })
         .collect::<Vec<_>>()
         .join("\n")
         .trim()
-        .to_string()
+        .to_owned()
 }
 
 fn classify(text: &str) -> Kind {
@@ -108,14 +107,19 @@ fn classify(text: &str) -> Kind {
     if is_doc {
         return Kind::Doc;
     }
-    if t.starts_with("/*") || t.starts_with("<!--") || t.starts_with("--[[") || t.starts_with("=begin") || t.starts_with("{-") {
+    if t.starts_with("/*")
+        || t.starts_with("<!--")
+        || t.starts_with("--[[")
+        || t.starts_with("=begin")
+        || t.starts_with("{-")
+    {
         Kind::Block
     } else {
         Kind::Line
     }
 }
 
-pub fn extract(lang: Lang, src: &str) -> Result<Vec<Comment>> {
+pub fn extract(lang: Lang, src: &str) -> Vec<Comment> {
     let mut out = Vec::new();
     let bytes = src.as_bytes();
     let (mut pos, mut line, mut line_start) = (0usize, 1usize, 0usize);
@@ -131,11 +135,23 @@ pub fn extract(lang: Lang, src: &str) -> Result<Vec<Comment>> {
         }
         pos = r.start;
         let text = src[r.start..r.end].to_string();
-        let kind = if r.docstring { Kind::Docstring } else { classify(&text) };
+        let kind = if r.docstring {
+            Kind::Docstring
+        } else {
+            classify(&text)
+        };
         let end_line = line + text.bytes().filter(|b| *b == b'\n').count();
-        out.push(Comment { start: r.start, end: r.end, line, col: r.start - line_start + 1, end_line, kind, text });
+        out.push(Comment {
+            start: r.start,
+            end: r.end,
+            line,
+            col: r.start - line_start + 1,
+            end_line,
+            kind,
+            text,
+        });
     }
-    Ok(dedupe(out))
+    dedupe(out)
 }
 
 fn dedupe(mut v: Vec<Comment>) -> Vec<Comment> {

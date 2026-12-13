@@ -40,20 +40,52 @@
         in
         {
           inherit package;
-          nix-matches-cli = pkgs.runCommand "ai-cant-comment-nix-matches-cli" { nativeBuildInputs = [ package ]; } ''
-            ai-cant-comment print hook-names > names
-            printf '%s\n' ${lib.escapeShellArgs generated.hookNames} > expected
-            diff -u names expected
-            ai-cant-comment print claude-settings --command ${lib.getExe package} > cli.json
-            cat > nix.json <<'JSON'
-            ${builtins.toJSON { inherit (generated) hooks; }}
-            JSON
-            ${lib.getExe pkgs.python3} -c 'import json,sys; a=json.load(open("cli.json")); b=json.load(open("nix.json")); sys.exit(0 if a==b else "claude hooks differ")'
+          clippy = package.overrideAttrs (old: {
+            pname = "${old.pname}-clippy";
+            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];
+            buildPhase = ''
+              runHook preBuild
+              cargo clippy --release --all-targets --offline -- -D warnings
+              runHook postBuild
+            '';
+            doCheck = false;
+            installPhase = "touch $out";
+          });
+          fmt =
+            pkgs.runCommand "ai-cant-comment-fmt"
+              {
+                nativeBuildInputs = [
+                  pkgs.cargo
+                  pkgs.rustfmt
+                ];
+              }
+              ''
+                cp -r ${package.src} src
+                chmod -R u+w src
+                cd src
+                cargo fmt --check
+                touch $out
+              '';
+          nixfmt = pkgs.runCommand "ai-cant-comment-nixfmt" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
+            nixfmt --check ${./flake.nix} ${./nix}/*.nix
             touch $out
           '';
+          nix-matches-cli =
+            pkgs.runCommand "ai-cant-comment-nix-matches-cli" { nativeBuildInputs = [ package ]; }
+              ''
+                ai-cant-comment print hook-names > names
+                printf '%s\n' ${lib.escapeShellArgs generated.hookNames} > expected
+                diff -u names expected
+                ai-cant-comment print claude-settings --command ${lib.getExe package} > cli.json
+                cat > nix.json <<'JSON'
+                ${builtins.toJSON { inherit (generated) hooks; }}
+                JSON
+                ${lib.getExe pkgs.python3} -c 'import json,sys; a=json.load(open("cli.json")); b=json.load(open("nix.json")); sys.exit(0 if a==b else "claude hooks differ")'
+                touch $out
+              '';
         }
       );
 
-      formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };
 }

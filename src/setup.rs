@@ -27,25 +27,7 @@ const MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Monitor
 
 pub fn init(root: &Path, mut a: InitArgs) -> Result<u8> {
     if a.managed {
-        let exe = std::env::current_exe()?.canonicalize()?;
-        let cmd = if a.command == "ai-cant-comment" { exe.display().to_string() } else { a.command.clone() };
-        let dir = managed_dirs()[0].join("managed-settings.d");
-        let p = dir.join("ai-cant-comment.json");
-        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {} (run with sudo)", dir.display()))?;
-        if p.exists() {
-            std::fs::remove_file(&p).with_context(|| format!("cannot replace {} (run with sudo)", p.display()))?;
-        }
-        merge_claude_settings(&p, &cmd).with_context(|| format!("cannot write {} (run with sudo)", p.display()))?;
-        println!("wrote  {}", p.display());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let uid = std::fs::metadata(&exe).map(|m| m.uid()).unwrap_or(0);
-            if uid != 0 {
-                println!("warn   {} is not owned by root; an agent running as you could replace it. Copy it to /usr/local/bin with sudo and rerun with --command /usr/local/bin/ai-cant-comment.", exe.display());
-            }
-        }
-        return Ok(0);
+        return init_managed(&a.command);
     }
     let mut implied = false;
     if !(a.config || a.claude || a.git_hook || a.github) {
@@ -56,13 +38,19 @@ pub fn init(root: &Path, mut a: InitArgs) -> Result<u8> {
     }
     if implied && !a.user {
         if let Some(p) = user_level_claude_hooks() {
-            println!("skip   .claude/settings.json (hooks already active for every project via {})", p.display());
+            println!(
+                "skip   .claude/settings.json (hooks already active for every project via {})",
+                p.display()
+            );
             a.claude = false;
         }
     }
     if implied && a.git_hook {
         if let Some(dir) = global_hooks_running_ai_cant_comment(root) {
-            println!("skip   git pre-commit (global hooks in {} already run ai-cant-comment)", dir.display());
+            println!(
+                "skip   git pre-commit (global hooks in {} already run ai-cant-comment)",
+                dir.display()
+            );
             a.git_hook = false;
         }
     }
@@ -82,42 +70,92 @@ pub fn init(root: &Path, mut a: InitArgs) -> Result<u8> {
             root.join(".claude/settings.json")
         };
         let changed = merge_claude_settings(&p, &a.command)?;
-        println!("{}  {}", if changed { "wrote " } else { "skip  " }, p.display());
+        println!(
+            "{}  {}",
+            if changed { "wrote " } else { "skip  " },
+            p.display()
+        );
     }
     if a.git_hook {
-        let hooks = crate::git::git(root, &["rev-parse", "--git-path", "hooks"]).context("not a git repository")?;
-        let dir = root.join(String::from_utf8_lossy(&hooks).trim());
-        std::fs::create_dir_all(&dir)?;
-        let p = dir.join("pre-commit");
-        let line = format!("{} check --staged --interactive || exit 1", a.command);
-        if p.exists() {
-            let cur = std::fs::read_to_string(&p).unwrap_or_default();
-            if cur.contains("ai-cant-comment") || cur.contains(&a.command) {
-                println!("skip   {} (already calls ai-cant-comment)", p.display());
-            } else {
-                println!("note   {} exists; add this line to it yourself:\n       {line}", p.display());
-            }
-        } else {
-            std::fs::write(&p, format!("#!/bin/sh\n{line}\n"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
-            }
-            println!("wrote  {}", p.display());
-        }
+        init_git_hook(root, &a.command)?;
     }
     if a.github {
-        let p = root.join(".github/workflows/ai-cant-comment.yml");
-        if p.exists() {
-            println!("skip   {} (already exists)", p.display());
-        } else {
-            std::fs::create_dir_all(p.parent().unwrap())?;
-            std::fs::write(&p, GITHUB_WORKFLOW)?;
-            println!("wrote  {}  (edit the install step to point at where you host ai-cant-comment)", p.display());
+        init_github(root)?;
+    }
+    Ok(0)
+}
+
+fn init_managed(command: &str) -> Result<u8> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let cmd = if command == "ai-cant-comment" {
+        exe.display().to_string()
+    } else {
+        command.to_owned()
+    };
+    let dir = managed_dirs()[0].join("managed-settings.d");
+    let p = dir.join("ai-cant-comment.json");
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("cannot create {} (run with sudo)", dir.display()))?;
+    if p.exists() {
+        std::fs::remove_file(&p)
+            .with_context(|| format!("cannot replace {} (run with sudo)", p.display()))?;
+    }
+    merge_claude_settings(&p, &cmd)
+        .with_context(|| format!("cannot write {} (run with sudo)", p.display()))?;
+    println!("wrote  {}", p.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(&exe).map_or(0, |m| m.uid());
+        if uid != 0 {
+            println!("warn   {} is not owned by root; an agent running as you could replace it. Copy it to /usr/local/bin with sudo and rerun with --command /usr/local/bin/ai-cant-comment.", exe.display());
         }
     }
     Ok(0)
+}
+
+fn init_git_hook(root: &Path, command: &str) -> Result<()> {
+    let hooks = crate::git::git(root, &["rev-parse", "--git-path", "hooks"])
+        .context("not a git repository")?;
+    let dir = root.join(String::from_utf8_lossy(&hooks).trim());
+    std::fs::create_dir_all(&dir)?;
+    let p = dir.join("pre-commit");
+    let line = format!("{command} check --staged --interactive || exit 1");
+    if p.exists() {
+        let cur = std::fs::read_to_string(&p).unwrap_or_default();
+        if cur.contains("ai-cant-comment") || cur.contains(command) {
+            println!("skip   {} (already calls ai-cant-comment)", p.display());
+        } else {
+            println!(
+                "note   {} exists; add this line to it yourself:\n       {line}",
+                p.display()
+            );
+        }
+    } else {
+        std::fs::write(&p, format!("#!/bin/sh\n{line}\n"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+        }
+        println!("wrote  {}", p.display());
+    }
+    Ok(())
+}
+
+fn init_github(root: &Path) -> Result<()> {
+    let p = root.join(".github/workflows/ai-cant-comment.yml");
+    if p.exists() {
+        println!("skip   {} (already exists)", p.display());
+    } else {
+        crate::state::ensure_parent(&p)?;
+        std::fs::write(&p, GITHUB_WORKFLOW)?;
+        println!(
+            "wrote  {}  (edit the install step to point at where you host ai-cant-comment)",
+            p.display()
+        );
+    }
+    Ok(())
 }
 
 fn hook_entry(cmd: &str, event: &str) -> Value {
@@ -126,12 +164,19 @@ fn hook_entry(cmd: &str, event: &str) -> Value {
 
 pub fn merge_claude_settings(path: &Path, cmd: &str) -> Result<bool> {
     let mut v: Value = if path.exists() {
-        serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| format!("{} is not valid JSON", path.display()))?
+        serde_json::from_str(&std::fs::read_to_string(path)?)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?
     } else {
         json!({})
     };
-    let hooks = v.as_object_mut().context("settings must be a JSON object")?.entry("hooks").or_insert_with(|| json!({}));
-    let hooks = hooks.as_object_mut().context("\"hooks\" must be an object")?;
+    let hooks = v
+        .as_object_mut()
+        .context("settings must be a JSON object")?
+        .entry("hooks")
+        .or_insert_with(|| json!({}));
+    let hooks = hooks
+        .as_object_mut()
+        .context("\"hooks\" must be an object")?;
     let mut changed = false;
     for (event, sub, matcher) in [
         ("PreToolUse", "pre-tool-use", Some(MATCHER)),
@@ -143,7 +188,13 @@ pub fn merge_claude_settings(path: &Path, cmd: &str) -> Result<bool> {
         let arr = hooks.entry(event).or_insert_with(|| json!([]));
         let arr = arr.as_array_mut().context("hook event must be an array")?;
         let already = arr.iter().any(|g| {
-            g.get("hooks").and_then(Value::as_array).map(|hs| hs.iter().any(|h| h.get("command").and_then(Value::as_str).map(|c| c.contains("hook claude")).unwrap_or(false))).unwrap_or(false)
+            g.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
+                hs.iter().any(|h| {
+                    h.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains("hook claude"))
+                })
+            })
         });
         if already {
             continue;
@@ -156,13 +207,13 @@ pub fn merge_claude_settings(path: &Path, cmd: &str) -> Result<bool> {
         changed = true;
     }
     if changed {
-        std::fs::create_dir_all(path.parent().unwrap())?;
+        crate::state::ensure_parent(path)?;
         std::fs::write(path, serde_json::to_string_pretty(&v)? + "\n")?;
     }
     Ok(changed)
 }
 
-pub fn doctor(root: &Path) -> Result<u8> {
+pub fn doctor(root: &Path) -> u8 {
     let mut bad = 0;
     let mut line = |ok: bool, what: String| {
         println!("{} {what}", if ok { "ok  " } else { "FAIL" });
@@ -171,18 +222,19 @@ pub fn doctor(root: &Path) -> Result<u8> {
         }
     };
     println!("root: {}", root.display());
-    let gpath = config::global_config_path();
-    println!(
-        "info global config: {}",
-        match &gpath {
-            Some(p) if p.is_file() => format!("{}{}", p.display(), std::fs::canonicalize(p).ok().filter(|c| c != p).map(|c| format!(" -> {}", c.display())).unwrap_or_default()),
-            Some(p) => format!("none ({} does not exist)", p.display()),
-            None => "none (HOME is not set)".into(),
-        }
-    );
+    println!("info global config: {}", global_config_desc());
     match Config::load(root) {
         Ok(c) => {
-            line(true, format!("repo config: {}", c.source.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none (global config and defaults)".into())));
+            line(
+                true,
+                format!(
+                    "repo config: {}",
+                    c.source.as_ref().map_or_else(
+                        || "none (global config and defaults)".into(),
+                        |p| p.display().to_string()
+                    )
+                ),
+            );
             match &c.disabled_by {
                 Some(why) => println!("info ai-cant-comment is OFF here: {why}"),
                 None => println!("info ai-cant-comment is ON here"),
@@ -190,45 +242,102 @@ pub fn doctor(root: &Path) -> Result<u8> {
         }
         Err(e) => line(false, format!("config: {e:#}")),
     }
-    let on_path = std::env::var("PATH").unwrap_or_default().split(':').any(|d| Path::new(d).join("ai-cant-comment").is_file());
-    line(on_path, "`ai-cant-comment` is on PATH (hooks call it by name)".into());
+    let on_path = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .any(|d| Path::new(d).join("ai-cant-comment").is_file());
+    line(
+        on_path,
+        "`ai-cant-comment` is on PATH (hooks call it by name)".into(),
+    );
     let claude_files = crate::hook::settings_candidates(root);
-    let managed = claude_files.iter().filter(|p| managed_dirs().iter().any(|d| p.starts_with(d))).any(|p| std::fs::read_to_string(p).map(|t| t.contains("hook claude")).unwrap_or(false));
-    println!("info managed (agent-proof) hooks: {}", if managed { "yes" } else { "no (optional: sudo ai-cant-comment init --managed)" });
+    let managed = claude_files
+        .iter()
+        .filter(|p| managed_dirs().iter().any(|d| p.starts_with(d)))
+        .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("hook claude")));
+    println!(
+        "info managed (agent-proof) hooks: {}",
+        if managed {
+            "yes"
+        } else {
+            "no (optional: sudo ai-cant-comment init --managed)"
+        }
+    );
     for ev in ["PreToolUse", "UserPromptSubmit", "Stop", "ConfigChange"] {
         let found = claude_files.iter().any(|p| {
             std::fs::read_to_string(p)
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                 .and_then(|v| v.get("hooks")?.get(ev).cloned())
-                .map(|e| e.to_string().contains("hook claude"))
-                .unwrap_or(false)
+                .is_some_and(|e| e.to_string().contains("hook claude"))
         });
         line(found, format!("Claude Code {ev} hook configured"));
     }
     if crate::git::toplevel(root).is_some() {
-        match (local_hooks_path(root), crate::protect::global_hooks_path()) {
-            (Some(l), Some(g)) => println!("warn this repository sets core.hooksPath = {l}, which replaces your global hooks in {}; ai-cant-comment must be called from there", g.display()),
-            (Some(l), None) => println!("info git hooks dir: {l} (core.hooksPath of this repository)"),
-            (None, Some(g)) => println!("info git hooks dir: {} (global core.hooksPath)", g.display()),
-            (None, None) => {}
-        }
-        let hooks = crate::git::git(root, &["rev-parse", "--git-path", "hooks"]).ok().map(|b| root.join(String::from_utf8_lossy(&b).trim()));
-        let pc = hooks.map(|d| d.join("pre-commit"));
-        let direct = pc.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.contains("ai-cant-comment")).unwrap_or(false);
-        let framework = std::fs::read_to_string(root.join(".pre-commit-config.yaml")).map(|t| t.contains("ai-cant-comment")).unwrap_or(false)
-            || std::fs::read_to_string(root.join("lefthook.yml")).map(|t| t.contains("ai-cant-comment")).unwrap_or(false);
-        line(direct || framework, "git pre-commit runs ai-cant-comment".into());
+        line(
+            git_hook_runs(root),
+            "git pre-commit runs ai-cant-comment".into(),
+        );
     }
-    let ci = std::fs::read_dir(root.join(".github/workflows"))
-        .map(|rd| rd.flatten().any(|e| std::fs::read_to_string(e.path()).map(|t| t.contains("ai-cant-comment check") || t.contains("/ai-cant-comment@")).unwrap_or(false)))
-        .unwrap_or(false);
-    line(ci, "CI workflow runs `ai-cant-comment check --base` (the backstop agents cannot skip)".into());
+    let ci = ci_runs(root);
+    line(
+        ci,
+        "CI workflow runs `ai-cant-comment check --base` (the backstop agents cannot skip)".into(),
+    );
     let sd = crate::state::state_dir();
     let writable = std::fs::create_dir_all(&sd).is_ok();
     line(writable, format!("grant store writable: {}", sd.display()));
     let _ = config::DEFAULT_LEDGER;
-    Ok(if bad == 0 { 0 } else { 1 })
+    u8::from(bad != 0)
+}
+
+fn global_config_desc() -> String {
+    let gpath = config::global_config_path();
+    match &gpath {
+        Some(p) if p.is_file() => format!(
+            "{}{}",
+            p.display(),
+            std::fs::canonicalize(p)
+                .ok()
+                .filter(|c| c != p)
+                .map(|c| format!(" -> {}", c.display()))
+                .unwrap_or_default()
+        ),
+        Some(p) => format!("none ({} does not exist)", p.display()),
+        None => "none (HOME is not set)".into(),
+    }
+}
+
+fn git_hook_runs(root: &Path) -> bool {
+    match (local_hooks_path(root), crate::protect::global_hooks_path()) {
+        (Some(l), Some(g)) => println!("warn this repository sets core.hooksPath = {l}, which replaces your global hooks in {}; ai-cant-comment must be called from there", g.display()),
+        (Some(l), None) => println!("info git hooks dir: {l} (core.hooksPath of this repository)"),
+        (None, Some(g)) => println!("info git hooks dir: {} (global core.hooksPath)", g.display()),
+        (None, None) => {}
+    }
+    let hooks = crate::git::git(root, &["rev-parse", "--git-path", "hooks"])
+        .ok()
+        .map(|b| root.join(String::from_utf8_lossy(&b).trim()));
+    let pc = hooks.map(|d| d.join("pre-commit"));
+    let direct = pc
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|t| t.contains("ai-cant-comment"));
+    let framework = std::fs::read_to_string(root.join(".pre-commit-config.yaml"))
+        .is_ok_and(|t| t.contains("ai-cant-comment"))
+        || std::fs::read_to_string(root.join("lefthook.yml"))
+            .is_ok_and(|t| t.contains("ai-cant-comment"));
+    direct || framework
+}
+
+fn ci_runs(root: &Path) -> bool {
+    std::fs::read_dir(root.join(".github/workflows")).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            std::fs::read_to_string(e.path()).is_ok_and(|t| {
+                t.contains("ai-cant-comment check") || t.contains("/ai-cant-comment@")
+            })
+        })
+    })
 }
 
 pub fn user_level_claude_hooks() -> Option<PathBuf> {
@@ -239,12 +348,14 @@ pub fn user_level_claude_hooks() -> Option<PathBuf> {
             files.extend(rd.flatten().map(|e| e.path()));
         }
     }
-    files.into_iter().find(|p| std::fs::read_to_string(p).map(|t| t.contains("hook claude pre-tool-use")).unwrap_or(false))
+    files
+        .into_iter()
+        .find(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("hook claude pre-tool-use")))
 }
 
 fn local_hooks_path(root: &Path) -> Option<String> {
     let out = crate::git::git(root, &["config", "--local", "--get", "core.hooksPath"]).ok()?;
-    let v = String::from_utf8_lossy(&out).trim().to_string();
+    let v = String::from_utf8_lossy(&out).trim().to_owned();
     if v.is_empty() {
         None
     } else {
@@ -321,7 +432,9 @@ pub fn git_hook_stub(cmd: &str, if_missing: IfMissing) -> String {
         ),
         IfMissing::Warn => format!("    echo \"ai-cant-comment: '{cmd}' was not found on PATH; comments were not checked\" >&2"),
     };
-    GIT_HOOK_TEMPLATE.replace("@MISSING@", &missing).replace("@CMD@", cmd)
+    GIT_HOOK_TEMPLATE
+        .replace("@MISSING@", &missing)
+        .replace("@CMD@", cmd)
 }
 
 pub fn claude_settings_json(cmd: &str) -> Result<String> {
@@ -329,12 +442,16 @@ pub fn claude_settings_json(cmd: &str) -> Result<String> {
     let p = dir.join("settings.json");
     merge_claude_settings(&p, cmd)?;
     let out = std::fs::read_to_string(&p)?;
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     Ok(out)
 }
 
 fn tempfile_dir() -> Result<PathBuf> {
-    let d = std::env::temp_dir().join(format!("ai-cant-comment-{}-{}", std::process::id(), crate::state::now()));
+    let d = std::env::temp_dir().join(format!(
+        "ai-cant-comment-{}-{}",
+        std::process::id(),
+        crate::state::now()
+    ));
     std::fs::create_dir_all(&d)?;
     Ok(d)
 }
@@ -374,9 +491,15 @@ fn chezmoi_name(rel: &str, executable: bool) -> PathBuf {
 
 fn existing_chezmoi_dir(dir: &Path, want: &Path) -> PathBuf {
     let mut cur = dir.to_path_buf();
-    for comp in want.iter() {
+    for comp in want {
         let name = comp.to_string_lossy().to_string();
-        let candidates = [name.clone(), format!("private_{name}"), format!("exact_{name}"), format!("private_exact_{name}"), format!("exact_private_{name}")];
+        let candidates = [
+            name.clone(),
+            format!("private_{name}"),
+            format!("exact_{name}"),
+            format!("private_exact_{name}"),
+            format!("exact_private_{name}"),
+        ];
         let found = candidates.iter().map(|c| cur.join(c)).find(|p| p.is_dir());
         cur = found.unwrap_or_else(|| cur.join(&name));
     }
@@ -392,7 +515,7 @@ fn put(path: &Path, content: &str, executable: bool, ours: &str) -> Result<&'sta
         }
         Ok(_) => return Ok("keep  "),
         Err(_) => {
-            std::fs::create_dir_all(path.parent().unwrap())?;
+            crate::state::ensure_parent(path)?;
             std::fs::write(path, content)?;
             "wrote "
         }
@@ -405,19 +528,25 @@ fn put(path: &Path, content: &str, executable: bool, ours: &str) -> Result<&'sta
     Ok(status)
 }
 
-pub fn dotfiles(a: DotfilesArgs) -> Result<u8> {
+pub fn dotfiles(a: &DotfilesArgs) -> Result<u8> {
     let dir = &a.dir;
     std::fs::create_dir_all(dir)?;
     let chez = a.layout == Layout::Chezmoi;
-    let hooks_rel = a.hooks_dir.trim_start_matches("~/").trim_matches('/').to_string();
+    let hooks_rel = a
+        .hooks_dir
+        .trim_start_matches("~/")
+        .trim_matches('/')
+        .to_owned();
     if Path::new(&hooks_rel).is_absolute() || hooks_rel.split('/').any(|c| c == "..") {
         anyhow::bail!("--hooks-dir must be relative to $HOME, e.g. .config/git/hooks");
     }
     let place = |rel: &str, exec: bool| -> PathBuf {
         if chez {
             let named = chezmoi_name(rel, exec);
-            let parent = named.parent().map(|p| existing_chezmoi_dir(dir, p)).unwrap_or_else(|| dir.clone());
-            parent.join(named.file_name().unwrap())
+            let parent = named
+                .parent()
+                .map_or_else(|| dir.clone(), |p| existing_chezmoi_dir(dir, p));
+            named.file_name().map_or(parent.clone(), |n| parent.join(n))
         } else {
             dir.join(rel)
         }
@@ -425,7 +554,11 @@ pub fn dotfiles(a: DotfilesArgs) -> Result<u8> {
     let mut kept = Vec::new();
 
     let cfgp = place(".config/ai-cant-comment/config.toml", false);
-    let st = if cfgp.exists() { "keep  " } else { put(&cfgp, GLOBAL_CONFIG_TEMPLATE, false, "")? };
+    let st = if cfgp.exists() {
+        "keep  "
+    } else {
+        put(&cfgp, GLOBAL_CONFIG_TEMPLATE, false, "")?
+    };
     println!("{st} {}", cfgp.display());
 
     if !a.no_git_hooks {
@@ -439,25 +572,46 @@ pub fn dotfiles(a: DotfilesArgs) -> Result<u8> {
             }
             *counts.entry(st).or_insert(0) += 1;
         }
-        let summary: Vec<String> = counts.iter().map(|(k, v)| format!("{} {v}", k.trim())).collect();
-        println!("hooks  {} ({})", place(&format!("{hooks_rel}/pre-commit"), true).parent().unwrap().display(), summary.join(", "));
+        let summary: Vec<String> = counts
+            .iter()
+            .map(|(k, v)| format!("{} {v}", k.trim()))
+            .collect();
+        let hook_file = place(&format!("{hooks_rel}/pre-commit"), true);
+        println!(
+            "hooks  {} ({})",
+            hook_file.parent().unwrap_or(&hook_file).display(),
+            summary.join(", ")
+        );
     }
 
     if !a.no_claude {
-        let cdir = if chez { existing_chezmoi_dir(dir, Path::new("dot_claude")) } else { dir.join(".claude") };
-        let templated = std::fs::read_dir(&cdir)
-            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).any(|n| n.contains("settings.json") && n != "settings.json"))
-            .unwrap_or(false);
+        let cdir = if chez {
+            existing_chezmoi_dir(dir, Path::new("dot_claude"))
+        } else {
+            dir.join(".claude")
+        };
+        let templated = std::fs::read_dir(&cdir).is_ok_and(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .any(|n| n.contains("settings.json") && n != "settings.json")
+        });
         if templated {
             println!("note   {} has a templated or modify_ settings file; add these hooks to it yourself:\n{}", cdir.display(), claude_settings_json(&a.command)?);
         } else {
             let p = cdir.join("settings.json");
             let changed = merge_claude_settings(&p, &a.command)?;
-            println!("{} {}", if changed { "wrote " } else { "same  " }, p.display());
+            println!(
+                "{} {}",
+                if changed { "wrote " } else { "same  " },
+                p.display()
+            );
         }
     }
     for k in &kept {
-        println!("keep   {} (already exists and is not a ai-cant-comment hook; merge it by hand)", k.display());
+        println!(
+            "keep   {} (already exists and is not a ai-cant-comment hook; merge it by hand)",
+            k.display()
+        );
     }
     println!();
     println!("next steps:");
@@ -527,7 +681,7 @@ disable_pragmas = []
 [languages]
 "#;
 
-const GITHUB_WORKFLOW: &str = r#"name: ai-cant-comment
+const GITHUB_WORKFLOW: &str = r"name: ai-cant-comment
 on:
   pull_request:
 permissions:
@@ -540,4 +694,4 @@ jobs:
         with:
           fetch-depth: 0
       - uses: naitokosuke/ai-cant-comment@main
-"#;
+";

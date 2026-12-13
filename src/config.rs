@@ -159,7 +159,7 @@ pub fn self_protected() -> Vec<String> {
 pub fn default_protected() -> Vec<String> {
     let mut v = self_protected();
     v.extend([
-        ".git/**".to_string(),
+        ".git/**".to_owned(),
         ".husky/**".into(),
         ".pre-commit-config.yaml".into(),
         "lefthook.yml".into(),
@@ -175,21 +175,46 @@ pub struct Pragma {
     pub max_line: Option<usize>,
 }
 
-pub fn default_pragmas() -> Vec<Pragma> {
-    let p = |name: &'static str, re: &str| Pragma { name, re: Regex::new(re).unwrap(), max_line: None };
-    let h = |name: &'static str, re: &str, max_line: usize| Pragma { name, re: Regex::new(re).unwrap(), max_line: Some(max_line) };
-    vec![
+pub fn default_pragmas() -> Result<Vec<Pragma>, regex::Error> {
+    let p = |name: &'static str, re: &str| {
+        Regex::new(re).map(|re| Pragma {
+            name,
+            re,
+            max_line: None,
+        })
+    };
+    let h = |name: &'static str, re: &str, max_line: usize| {
+        Regex::new(re).map(|re| Pragma {
+            name,
+            re,
+            max_line: Some(max_line),
+        })
+    };
+    [
         h("shebang", r"^!", 1),
-        h("encoding", r"(^-\*-.*coding[:=]|^(vim?|ex):.*(fileencoding|encoding)=|^coding[:=])", 2),
+        h(
+            "encoding",
+            r"(^-\*-.*coding[:=]|^(vim?|ex):.*(fileencoding|encoding)=|^coding[:=])",
+            2,
+        ),
         h("copyright", r"(?i)^(copyright\b|\(c\)\s|©)", 3),
         p("spdx", r"^SPDX-(License-Identifier|FileCopyrightText):"),
-        p("eslint", r"^eslint(-disable(-next-line|-line)?|-enable)?(\s|$)"),
+        p(
+            "eslint",
+            r"^eslint(-disable(-next-line|-line)?|-enable)?(\s|$)",
+        ),
         p("prettier", r"^prettier-ignore\b"),
         p("biome", r"^biome-ignore\b"),
         p("typescript", r"^@ts-(ignore|expect-error|nocheck|check)\b"),
         p("triple-slash", r"^<(reference|amd-module|amd-dependency)\b"),
-        p("coverage", r"^(istanbul|c8|v8|node:coverage)\s+(ignore|disable|enable)\b"),
-        p("bundler", r"^(webpack[A-Z]\w*\s*:|@vite-ignore\b|[#@]__(PURE|NO_SIDE_EFFECTS|INLINE)__)"),
+        p(
+            "coverage",
+            r"^(istanbul|c8|v8|node:coverage)\s+(ignore|disable|enable)\b",
+        ),
+        p(
+            "bundler",
+            r"^(webpack[A-Z]\w*\s*:|@vite-ignore\b|[#@]__(PURE|NO_SIDE_EFFECTS|INLINE)__)",
+        ),
         p("jsx", r"^@(jsx|jsxImportSource|jsxFrag|jsxRuntime)\s"),
         p("flow", r"^@flow\b"),
         p("license-preserve", r"^@(license|preserve)\b"),
@@ -198,7 +223,10 @@ pub fn default_pragmas() -> Vec<Pragma> {
         p("tslint", r"^tslint:(disable|enable)"),
         p("noqa", r"^noqa\b"),
         p("type-ignore", r"^type:\s*ignore\b"),
-        p("python-tools", r"^(pyright|mypy|pylint|ruff|isort|flake8|pyre-\w+|pytype)\s*:"),
+        p(
+            "python-tools",
+            r"^(pyright|mypy|pylint|ruff|isort|flake8|pyre-\w+|pytype)\s*:",
+        ),
         p("black", r"^fmt:\s*(off|on|skip)\b"),
         p("coverage-py", r"^pragma:\s*no\s*(cover|branch)\b"),
         p("go-directive", r"^go:[a-z]+\b"),
@@ -210,21 +238,32 @@ pub fn default_pragmas() -> Vec<Pragma> {
         p("nosec", r"^#?nosec\b"),
         p("sonar", r"^NOSONAR\b"),
         p("rubocop", r"^rubocop:(disable|enable|todo)\b"),
-        p("ruby-magic", r"^(frozen_string_literal|typed|warn_indent|shareable_constant_value)\s*:"),
+        p(
+            "ruby-magic",
+            r"^(frozen_string_literal|typed|warn_indent|shareable_constant_value)\s*:",
+        ),
         p("shellcheck", r"^(shellcheck|shfmt)\s"),
         p("clang-format", r"^clang-format\s+(off|on)\b"),
         p("clang-tidy", r"^NOLINT(NEXTLINE|BEGIN|END)?\b"),
         p("cppcheck", r"^cppcheck-suppress\b"),
-        p("intellij", r"^(@formatter:(off|on)|noinspection\b|language=)"),
+        p(
+            "intellij",
+            r"^(@formatter:(off|on)|noinspection\b|language=)",
+        ),
         p("swiftlint", r"^swiftlint:(disable|enable)\b"),
         p("ktlint", r"^ktlint-(disable|enable)\b"),
-        p("php-tools", r"^(phpcs:(ignore|disable|enable)|@phpstan-ignore|@psalm-)"),
+        p(
+            "php-tools",
+            r"^(phpcs:(ignore|disable|enable)|@phpstan-ignore|@psalm-)",
+        ),
         p("spell", r"^(cspell|spell-checker)\s*:"),
         p("yaml-ls", r"^yaml-language-server:"),
         p("tflint", r"^tflint-ignore:"),
         p("checkov", r"^checkov:skip="),
         p("jscpd", r"^jscpd:ignore"),
     ]
+    .into_iter()
+    .collect()
 }
 
 pub struct Config {
@@ -255,7 +294,11 @@ fn build_globs(pats: &[String]) -> Result<GlobSet> {
 
 impl Config {
     pub fn from_raw(root: PathBuf, raw: RawConfig, source: Option<PathBuf>) -> Result<Config> {
-        let include = if raw.include.is_empty() { None } else { Some(build_globs(&raw.include)?) };
+        let include = if raw.include.is_empty() {
+            None
+        } else {
+            Some(build_globs(&raw.include)?)
+        };
         let mut excl = raw.exclude.clone();
         excl.push(raw.ledger.clone());
         let exclude = build_globs(&excl)?;
@@ -264,7 +307,10 @@ impl Config {
         sp.push(raw.ledger.clone());
         let self_protected = build_globs(&sp)?;
         let pragmas = if raw.default_pragmas {
-            default_pragmas().into_iter().filter(|p| !raw.disable_pragmas.iter().any(|d| d == p.name)).collect()
+            default_pragmas()?
+                .into_iter()
+                .filter(|p| !raw.disable_pragmas.iter().any(|d| d == p.name))
+                .collect()
         } else {
             vec![]
         };
@@ -274,8 +320,25 @@ impl Config {
             .map(|p| Regex::new(p).with_context(|| format!("invalid allow_patterns regex: {p}")))
             .collect::<Result<Vec<_>>>()?;
         let enabled = raw.enabled;
-        let disabled_by = if enabled { None } else { Some("enabled = false".into()) };
-        Ok(Config { root, raw, enabled, disabled_by, global_source: None, include, exclude, protected, self_protected, pragmas, allow_patterns, source })
+        let disabled_by = if enabled {
+            None
+        } else {
+            Some("enabled = false".into())
+        };
+        Ok(Config {
+            root,
+            raw,
+            enabled,
+            disabled_by,
+            global_source: None,
+            include,
+            exclude,
+            protected,
+            self_protected,
+            pragmas,
+            allow_patterns,
+            source,
+        })
     }
 
     pub fn load(root: &Path) -> Result<Config> {
@@ -286,7 +349,11 @@ impl Config {
         }
         let out_of_scope = repo_in_scope(root, &raw.only_repos, &raw.skip_repos)?;
         let path = root.join(CONFIG_FILE);
-        let (repo, source) = if path.is_file() { (Some(parse_partial(&path)?), Some(path)) } else { (None, None) };
+        let (repo, source) = if path.is_file() {
+            (Some(parse_partial(&path)?), Some(path))
+        } else {
+            (None, None)
+        };
         let repo_enabled = repo.as_ref().and_then(|r| r.enabled);
         if let Some(r) = repo {
             raw.apply(r);
@@ -299,7 +366,9 @@ impl Config {
                 cfg.disabled_by = None;
             }
             (Some(false), _) => cfg.disabled_by = Some(format!("enabled = false in {CONFIG_FILE}")),
-            (None, _) if !cfg.enabled => cfg.disabled_by = Some("enabled = false in the global config".into()),
+            (None, _) if !cfg.enabled => {
+                cfg.disabled_by = Some("enabled = false in the global config".into());
+            }
             (None, Some(why)) => {
                 cfg.enabled = false;
                 cfg.disabled_by = Some(why);
@@ -310,7 +379,8 @@ impl Config {
     }
 
     pub fn rel(&self, path: &Path) -> PathBuf {
-        path.strip_prefix(&self.root).map(|p| p.to_path_buf()).unwrap_or_else(|_| path.to_path_buf())
+        path.strip_prefix(&self.root)
+            .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
     }
 
     pub fn is_checked(&self, rel: &Path) -> bool {
@@ -346,7 +416,7 @@ impl Config {
                 continue;
             }
             if p.re.is_match(body) {
-                return Some(p.name.to_string());
+                return Some(p.name.to_owned());
             }
         }
         for r in &self.allow_patterns {
@@ -370,21 +440,32 @@ pub fn find_root_opt(start: &Path) -> Option<PathBuf> {
 }
 
 pub fn find_root(start: &Path) -> PathBuf {
-    let start = if start.is_file() { start.parent().unwrap_or(start) } else { start };
+    let start = if start.is_file() {
+        start.parent().unwrap_or(start)
+    } else {
+        start
+    };
     find_root_opt(start).unwrap_or_else(|| start.to_path_buf())
 }
 
 fn parse_partial(path: &Path) -> Result<PartialConfig> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
 }
 
 pub fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).map(PathBuf::from)
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn xdg_config_home() -> Option<PathBuf> {
-    match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+    match std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
         Some(p) if p.is_absolute() => Some(p),
         _ => home().map(|h| h.join(".config")),
     }
@@ -414,7 +495,7 @@ fn repo_globs(pats: &[String]) -> Result<GlobSet> {
     let mut b = GlobSetBuilder::new();
     for p in pats {
         let e = expand_tilde(p).to_string_lossy().replace('\\', "/");
-        let e = e.trim_end_matches('/').to_string();
+        let e = e.trim_end_matches('/').to_owned();
         b.add(Glob::new(&e).with_context(|| format!("invalid repo glob: {p}"))?);
         if !e.ends_with("**") {
             b.add(Glob::new(&format!("{e}/**"))?);
@@ -434,10 +515,14 @@ fn repo_in_scope(root: &Path, only: &[String], skip: &[String]) -> Result<Option
         Ok(candidates.iter().any(|c| gs.is_match(c)))
     };
     if !only.is_empty() && !hit(only)? {
-        return Ok(Some("this repository is not listed in only_repos of the global config".into()));
+        return Ok(Some(
+            "this repository is not listed in only_repos of the global config".into(),
+        ));
     }
     if !skip.is_empty() && hit(skip)? {
-        return Ok(Some("this repository is listed in skip_repos of the global config".into()));
+        return Ok(Some(
+            "this repository is listed in skip_repos of the global config".into(),
+        ));
     }
     Ok(None)
 }
