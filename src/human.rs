@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 
 pub const AGENT_ENV_VARS: &[&str] = &[
     "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",
     "CURSOR_AGENT",
     "CODEX_SANDBOX",

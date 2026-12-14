@@ -58,7 +58,10 @@ in
       type = lib.types.bool;
       default = hasClaudeCode && config.programs.claude-code.enable;
       defaultText = lib.literalExpression "config.programs.claude-code.enable";
-      description = "Add the Claude Code hooks to `programs.claude-code.settings`.";
+      description = ''
+        Add the Claude Code hooks to `programs.claude-code.settings`, and deny writes to the grant store
+        from Claude Code's Bash sandbox (`sandbox.filesystem.denyWrite`), which takes effect once the sandbox is on.
+      '';
     };
   };
 
@@ -86,7 +89,10 @@ in
       })
 
       (lib.optionalAttrs hasClaudeCode {
-        programs.claude-code.settings = lib.mkIf cfg.claudeCode.enable { inherit (generated) hooks; };
+        programs.claude-code.settings = lib.mkIf cfg.claudeCode.enable {
+          inherit (generated) hooks;
+          sandbox.filesystem.denyWrite = [ "${config.xdg.stateHome}/ai-cant-comment" ];
+        };
       })
     ]
   );

@@ -330,6 +330,15 @@ pub fn user_prompt_submit(input: &Value) -> Result<Outcome> {
     }
 
     if let Some(globs) = state::parse_grant(prompt, &cfg.raw.grant_token) {
+        if let Some(why) = crate::ancestry::launched_by_agent() {
+            state::clear_grant(sid);
+            return Ok(Outcome::Block(format!(
+                "ai-cant-comment: [[{}]] was not accepted, because this Claude Code session did not come from you: {why}. \
+An agent that starts another agent cannot grant itself permission to add comments. \
+Type the grant in a Claude Code session that you started yourself.",
+                cfg.raw.grant_token
+            )));
+        }
         let scope = if globs.is_empty() {
             "all files".to_owned()
         } else {

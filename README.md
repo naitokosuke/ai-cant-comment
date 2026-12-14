@@ -41,6 +41,7 @@ Allow docs only [[allow-comments: src/parser/**, README.md]]
 ```
 
 - The `UserPromptSubmit` hook **only runs when a human submits a prompt**. An agent can't trigger it from its own output or tool calls.
+- **An agent can't grant itself by starting another agent.** A nested `claude -p "[[allow-comments]] ..."` launched from the agent's shell gets a prompt the agent wrote, so the hook refuses the token (and blocks that prompt) when the Claude Code session it runs in did not come from you. It looks at two things: whether the `claude` process was started from a command an agent ran (Claude Code [sets `CLAUDE_CODE_CHILD_SESSION`](https://code.claude.com/docs/en/env-vars) in the commands it runs, and markers such as `CODEX_SANDBOX` and `GEMINI_CLI` show the same for other agents), and whether another agent (`claude`, `codex`, `gemini`, `cursor-agent`, `aider`, `opencode`, ...) is among its parent processes. A session you start in a terminal, an IDE or the desktop app, or one served by `claude remote-control`, is yours. The shell guard also refuses commands that start agent CLIs in the first place.
 - A grant lasts **for that turn only**. If the next prompt has no token, the grant is revoked automatically. It also expires after 120 minutes.
 - Grants are keyed by session ID, so they never leak into another session.
 - Tokens inside pasted text (the part Claude Code wraps in `<pasted_content>`) are ignored, so a token hidden in someone else's document can't open the gate.
@@ -77,8 +78,10 @@ To approve these comments, type K7QM and press Enter:
 | `git commit --no-verify` / `-n`, `core.hooksPath`, `SKIP=`, `HUSKY=0` | Refused as shell operations. CI still catches it |
 | Write files directly from the shell | The `Stop` hook checks the diff at the end of the turn |
 | A nested `claude --bare` or `--settings '{"disableAllHooks":true}'` | Refused as shell operations |
+| Start another agent with a grant in its prompt (`claude -p "$TOKEN ..."`, even with the token built in the shell) | Starting `claude`, `codex`, `gemini` and similar CLIs is refused as a shell operation (`--version` and `--help` are fine). If one starts anyway, its session's grant is refused (see above) |
+| Feed the hook a forged prompt (`ai-cant-comment hook claude user-prompt-submit`) | Refused as a shell operation |
 | Run `ai-cant-comment approve` | Refused as a shell operation, and it needs a TTY and a random code anyway |
-| Forge the grant file (`~/.local/state/ai-cant-comment`) | Refused as a shell operation. But see Limitations below |
+| Forge the grant file (`~/.local/state/ai-cant-comment`) | Refused as a shell operation, and refused by the OS under Claude Code's Bash sandbox (see "Grants and sandboxes") |
 | Rewrite the global config (`~/.config/ai-cant-comment`) or the global git hooks | Write/Edit and shell operations are refused, including symlink targets (the files in your dotfiles) and chezmoi sources (`dot_config/...`) |
 | Drop `core.hooksPath` from `~/.gitconfig`, or pull in another config with `[include]` | Only Edits that change those lines are refused (name or alias changes go through). `git config --global` changes to them are refused too |
 | Commit with a different `HOME=` / `XDG_CONFIG_HOME=` / `GIT_CONFIG_GLOBAL=` | Refused as shell operations |
@@ -295,6 +298,24 @@ You can also opt in instead: put `enabled = false` in the global config and `ena
 
 In a disabled repository, comment checks, escape-hatch checks such as `--no-verify` and the notice to Claude all stop. Protection of the global config, the hooks and the Claude settings themselves continues even inside a disabled repository, so the global switch can't be flipped from there.
 
+### Grants and sandboxes
+
+Claude Code [runs command hooks outside its Bash sandbox](https://code.claude.com/docs/en/sandbox-reference#what-runs-outside-the-sandbox), and runs Bash commands, and every program they start, inside it. A `claude` that the agent starts from its shell, and that session's hooks, are therefore sandboxed too. With this in `~/.claude/settings.json`:
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": { "denyWrite": ["~/.local/state/ai-cant-comment"] }
+  }
+}
+```
+
+the operating system refuses every write to the grant store that comes from the agent's shell, however the command is disguised, while the hook of your own session still records your grants. `allowUnsandboxedCommands: false` stops Claude from retrying a refused command outside the sandbox. The home-manager module adds the `denyWrite` entry; turning the sandbox on is up to you. `ai-cant-comment doctor` shows whether the grant store is protected this way.
+
+If you instead wrap the whole `claude` process in a sandbox of your own (for example `sandbox-exec` with a Seatbelt profile), the hooks run inside that sandbox as well. The grant store then has to be writable for grants to work, and the agent's shell can write it too: inside such a wrapper there is no OS boundary between the hook and the agent, and only the shell guard and the checks above stand in the way.
+
 ### Caveats
 
 - If a repository sets its own `core.hooksPath` (husky sets `.husky/_`), the global hooks aren't used there. `ai-cant-comment doctor` warns about it; add `ai-cant-comment check --staged --interactive` to `.husky/pre-commit` in that case. CI checks are unaffected.
@@ -367,11 +388,11 @@ For a Claude Code Edit, the edit is applied to the content on disk and the predi
 ## Tests
 
 ```sh
-cargo test --release                                                # 27 tests
+cargo test --release                                                # 33 tests
 python3 scripts/approve_pty_test.py target/release/ai-cant-comment # approve through a pseudo-terminal
 ```
 
-What they cover: detection in 22 languages (no false hits on tricky symbols inside strings, regexes, raw strings, template strings, f-strings, heredocs and JSX, including 21 hard cases), docstring and doc comment settings, directives, the staged / worktree / base modes, moves and renames, rewording existing comments, the ledger and CI notices, blocking Write / Edit / MultiEdit / NotebookEdit, protected files and 12 kinds of shell escape hatches, grants limited to the turn, the session and paths, grant expiry, ignoring tokens in pasted text, catching shell writes in the `Stop` hook without looping forever, `approve` requiring a TTY, the output of `fix`, merging and idempotency of `init`, a real `git commit` being stopped by pre-commit, and refusing `ConfigChange`.
+What they cover: detection in 22 languages (no false hits on tricky symbols inside strings, regexes, raw strings, template strings, f-strings, heredocs and JSX, including 21 hard cases), docstring and doc comment settings, directives, the staged / worktree / base modes, moves and renames, rewording existing comments, the ledger and CI notices, blocking Write / Edit / MultiEdit / NotebookEdit, protected files and 12 kinds of shell escape hatches, grants limited to the turn, the session and paths, grant expiry, ignoring tokens in pasted text, catching shell writes in the `Stop` hook without looping forever, `approve` requiring a TTY, the output of `fix`, merging and idempotency of `init`, a real `git commit` being stopped by pre-commit, refusing `ConfigChange`, refusing grants in a session started by another agent (by its parent processes and by the environment it was started with) while accepting them in one a person started, the shell guard against starting agent CLIs (including the token-built-in-the-shell case), and `doctor` reporting whether the Bash sandbox protects the grant store.
 
 Six of them are about dotfiles: how global and repository settings layer (protections can't be removed from a repository, broken config is an error), scoping with `skip_repos` / `only_repos` / `enabled`, `dotfiles` exports being idempotent and free of machine-specific paths (both layouts, templates never overwritten), a real `git commit` being stopped by symlinked global hooks while the repository's own pre-commit and commit-msg still run, commits stopping when the binary is missing, protection of the global config, the Claude settings, the hooks and their symlink targets or chezmoi sources, protection of `hooksPath` and `[include]` in gitconfig, 14 kinds of shell escape hatches, and `init` detecting dotfiles-managed settings to avoid duplicates.
 
@@ -421,9 +442,10 @@ ai-cant-comment leaves detection to a small lexer and focuses on the policy (for
 
 ## Limitations
 
-- **The agent runs as the same OS user as you.** With a shell, any local mechanism can in principle be defeated on purpose (for example, writing the grant file through an obfuscated command). The shell guard is pattern-based and not complete. What this tool reliably stops is the everyday behaviour of ignoring instructions and writing comments anyway. To stop deliberate evasion as well, add **CI + CODEOWNERS + branch protection** (server side) and `init --managed`.
+- **The agent runs as the same OS user as you.** Without an OS boundary, a shell can in principle defeat any local mechanism on purpose: writing the grant file through obfuscated code, or starting another agent from a detached process with a cleaned environment, which hides it from the parent-process check. The shell guard is pattern-based and not complete. What this tool reliably stops is the everyday behaviour of ignoring instructions and writing comments anyway, including the nested-agent trick. To stop deliberate evasion of the grant store as well, use Claude Code's Bash sandbox as described in "Grants and sandboxes", and `init --managed` for the hooks themselves.
 - The lexers are hand-written. Compared with the earlier tree-sitter version on 11 open-source repositories and the Go standard library (about 16,000 files and 462,000 comments), 99.95% of results matched, and every difference was an error in the tree-sitter version (mostly comments it missed after a parse error). Unusual syntax may still be missed.
-- End-to-end behaviour has not yet been verified in a live Claude Code session. The hook input and output follow the official documentation (`tool_input.file_path` / `old_string` / `new_string`, exit code 2 to block, `stop_hook_active` and so on) and are tested by feeding JSON of the same shape. The first time, run `ai-cant-comment doctor`, then ask the agent to write a comment and check that it is stopped.
+- The hooks have been tried in live Claude Code sessions on macOS (a comment-adding Write blocked, a grant letting it through, pre-commit stopping a commit) and on Linux (a nested `claude -p` with a grant built in the shell refused, Claude Code 2.1.346). The automated tests feed JSON of the documented shape. The first time, run `ai-cant-comment doctor`, then ask the agent to write a comment and check that it is stopped.
+- The parent-process check reads `/proc` on Linux and `ps` on macOS; the macOS path has not been run on a Mac yet. A session started by another Claude Code process that isn't `claude remote-control` (for example a background session it spawns) is treated as not yours, so grants don't work there.
 - If a comment with the same text already exists in the file, adding another copy isn't counted as new (a second `// TODO`, for example).
 - Embedded languages aren't analysed: `<script>` / `<style>` inside HTML, Vue and Svelte files, code blocks in Markdown. Markdown itself isn't checked.
 - Files in unsupported languages (extensions) aren't checked. Map them to a supported language with `[languages]`, or audit with `--all`.

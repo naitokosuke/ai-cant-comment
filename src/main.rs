@@ -1,4 +1,5 @@
 mod analyze;
+mod ancestry;
 mod cli;
 mod config;
 mod extract;
