@@ -387,7 +387,7 @@ nix develop
 
 The shell provides Rust (`cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer` and the standard library source), Python for `scripts/approve_pty_test.py`, `git` and `nixfmt`. They come from the nixpkgs revision in `flake.lock`, which is also what `nix flake check` and CI build with. The nixpkgs manual recommends its own `rustc` and `cargo` for stable Rust and community overlays only for beta or nightly, so there is no Rust overlay or `rust-toolchain.toml`. Updating `flake.lock` (`nix flake update`) is how the toolchain is upgraded.
 
-Inside the shell, `CARGO_HOME` points at `~/.cache/ai-cant-comment/cargo`, so that Cargo runs the pinned `clippy` and `rustfmt` instead of ones installed by rustup in `~/.cargo/bin`.
+If you also use rustup, keep `~/.cargo/bin` on your `PATH` (rustup's installer does this). Cargo looks for `cargo clippy` and `cargo fmt` in `$CARGO_HOME/bin` before `$PATH` unless that directory is on `$PATH` ([The Cargo Book](https://doc.rust-lang.org/cargo/reference/external-tools.html)). With it on `$PATH`, `nix develop` puts the pinned tools in front, and they are the ones that run.
 
 These are the commands CI runs:
 

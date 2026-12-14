@@ -21,10 +21,17 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        shell: nix develop --ignore-environment --keep HOME --keep CARGO_TERM_COLOR --command bash -e {0}
+        shell: nix develop --command bash -e {0}
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
+      - name: Cargo runs the pinned clippy and rustfmt
+        run: |
+          cargo --version
+          test "$(cargo clippy --version)" = "$(cargo-clippy --version)"
+          test "$(cargo fmt --version)" = "$(cargo-fmt --version)"
+          cargo clippy --version
+          cargo fmt --version
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

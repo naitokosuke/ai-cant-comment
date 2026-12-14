@@ -35,9 +35,6 @@
             pkgs.nixfmt
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-          shellHook = ''
-            export CARGO_HOME="''${XDG_CACHE_HOME:-$HOME/.cache}/ai-cant-comment/cargo"
-          '';
         };
       });
 
