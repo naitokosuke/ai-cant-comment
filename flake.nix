@@ -22,6 +22,25 @@
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.ai-cant-comment;
       });
 
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.rust-analyzer
+            pkgs.python3
+            pkgs.git
+            pkgs.nixfmt
+          ];
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          shellHook = ''
+            export CARGO_HOME="''${XDG_CACHE_HOME:-$HOME/.cache}/ai-cant-comment/cargo"
+          '';
+        };
+      });
+
       overlays.default = final: _prev: {
         ai-cant-comment = final.callPackage ./nix/package.nix { };
       };
@@ -70,6 +89,20 @@
             nixfmt --check ${./flake.nix} ${./nix}/*.nix
             touch $out
           '';
+          approve-pty =
+            pkgs.runCommand "ai-cant-comment-approve-pty"
+              {
+                nativeBuildInputs = [
+                  pkgs.git
+                  pkgs.python3
+                ];
+              }
+              ''
+                export HOME=$TMPDIR
+                python3 ${./scripts/approve_pty_test.py} ${lib.getExe package}
+                touch $out
+              '';
+          devShell = self.devShells.${pkgs.stdenv.hostPlatform.system}.default;
           nix-matches-cli =
             pkgs.runCommand "ai-cant-comment-nix-matches-cli" { nativeBuildInputs = [ package ]; }
               ''

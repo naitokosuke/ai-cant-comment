@@ -16,20 +16,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
-    name: fmt, clippy, test
+  develop:
+    name: fmt, clippy, test (nix develop)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: nix develop --ignore-environment --keep HOME --keep CARGO_TERM_COLOR --command bash -e {0}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.1
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: cachix/install-nix-action@v31
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: python3 scripts/approve_pty_test.py target/debug/ai-cant-comment
+      - run: nixfmt --check flake.nix nix/*.nix
       - name: Scan this repository with itself
         run: cargo run --quiet --locked -- check --all src tests scripts nix flake.nix action.yml .github
 

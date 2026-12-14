@@ -377,20 +377,37 @@ Six of them are about dotfiles: how global and repository settings layer (protec
 
 The Nix flake also checks that the hook definitions in `nix/generated.nix` match what the CLI prints (`nix flake check`).
 
+## Development
+
+Every tool needed to build, lint and test is pinned by the flake, so contributors get the same versions as CI:
+
+```sh
+nix develop
+```
+
+The shell provides Rust (`cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer` and the standard library source), Python for `scripts/approve_pty_test.py`, `git` and `nixfmt`. They come from the nixpkgs revision in `flake.lock`, which is also what `nix flake check` and CI build with. The nixpkgs manual recommends its own `rustc` and `cargo` for stable Rust and community overlays only for beta or nightly, so there is no Rust overlay or `rust-toolchain.toml`. Updating `flake.lock` (`nix flake update`) is how the toolchain is upgraded.
+
+Inside the shell, `CARGO_HOME` points at `~/.cache/ai-cant-comment/cargo`, so that Cargo runs the pinned `clippy` and `rustfmt` instead of ones installed by rustup in `~/.cargo/bin`.
+
+These are the commands CI runs:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+python3 scripts/approve_pty_test.py target/debug/ai-cant-comment
+nixfmt --check flake.nix nix/*.nix
+nix flake check
+```
+
 ## Code quality
 
 The code is held to strict, machine-checked rules:
 
 - **Lints:** Clippy's `all` and `pedantic` groups are errors, plus a set of `restriction` lints (no `unwrap`, `expect`, `panic!`, `todo!` or `dbg!` outside tests; every `allow` needs a reason). `unsafe` code is forbidden. The full list is the `[lints]` table in `Cargo.toml`. The one exception is `struct_excessive_bools`, because two structs mirror on/off settings from the config file and the command line.
 - **Formatting:** `rustfmt` (`rustfmt.toml`) and `nixfmt` for the Nix files.
-- **CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy -- -D warnings`, the tests, the pseudo-terminal test, `nix flake check`, and on pull requests ai-cant-comment itself, checking the changes against the base branch. The Rust toolchain is pinned so that new lints arrive with a deliberate upgrade.
-- **Nix:** `nix flake check` runs Clippy, `rustfmt --check` and `nixfmt --check` as well as the build and tests.
-
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-nix flake check
-```
+- **CI** (`.github/workflows/ci.yml`): the commands above inside `nix develop`, `nix flake check`, and on pull requests ai-cant-comment itself, checking the changes against the base branch.
+- **Nix:** `nix flake check` builds the package and runs its tests, Clippy, `rustfmt --check`, `nixfmt --check`, the pseudo-terminal test, and checks that the development shell builds.
 
 ## Prior art
 
