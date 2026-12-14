@@ -279,16 +279,65 @@ pub fn doctor(root: &Path) -> u8 {
             "git pre-commit runs ai-cant-comment".into(),
         );
     }
-    let ci = ci_runs(root);
-    line(
-        ci,
-        "CI workflow runs `ai-cant-comment check --base` (the backstop agents cannot skip)".into(),
+    println!(
+        "info CI workflow runs `ai-cant-comment check --base`: {}",
+        if ci_runs(root) {
+            "yes"
+        } else {
+            "no (optional)"
+        }
     );
     let sd = crate::state::state_dir();
     let writable = std::fs::create_dir_all(&sd).is_ok();
     line(writable, format!("grant store writable: {}", sd.display()));
+    println!(
+        "info grant store vs agent shells: {}",
+        grant_store_protection(&claude_files, &sd)
+    );
     let _ = config::DEFAULT_LEDGER;
     u8::from(bad != 0)
+}
+
+fn settings_values(files: &[PathBuf]) -> Vec<Value> {
+    files
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+        .collect()
+}
+
+fn covers(entry: &str, dir: &Path) -> bool {
+    let e = entry.trim_end_matches("/**").trim_end_matches('/');
+    let e = e
+        .strip_prefix("//")
+        .map_or_else(|| e.to_owned(), |rest| format!("/{rest}"));
+    let p = config::expand_tilde(&e);
+    p.is_absolute() && dir.starts_with(&p)
+}
+
+pub fn grant_store_protection(files: &[PathBuf], state: &Path) -> String {
+    let vals = settings_values(files);
+    let sandbox = |v: &Value, k: &str| v.get("sandbox").and_then(|s| s.get(k)).cloned();
+    let enabled = vals
+        .iter()
+        .any(|v| sandbox(v, "enabled") == Some(Value::Bool(true)));
+    let strict = vals
+        .iter()
+        .any(|v| sandbox(v, "allowUnsandboxedCommands") == Some(Value::Bool(false)));
+    let denied = vals.iter().any(|v| {
+        v.pointer("/sandbox/filesystem/denyWrite")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|e| covers(e, state)))
+    });
+    if enabled && strict && denied {
+        "protected (Claude Code's Bash sandbox denies writes there, also for agents started from the shell)".into()
+    } else {
+        format!(
+            "not protected by the OS: turn on Claude Code's Bash sandbox with \
+sandbox.filesystem.denyWrite [\"{}\"] and sandbox.allowUnsandboxedCommands false (see README, \"Grants and sandboxes\")",
+            state.display()
+        )
+    }
 }
 
 fn global_config_desc() -> String {

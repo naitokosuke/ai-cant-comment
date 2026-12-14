@@ -4,6 +4,25 @@ pub struct Rule {
     pub re: Regex,
     pub reason: &'static str,
     pub always: bool,
+    pub unless_followed_by: Option<Regex>,
+}
+
+const LAUNCHERS: &str = "exec|nohup|nice|time|setsid|sudo|caffeinate|xargs|env|timeout|script|watch|unbuffer|stdbuf|npx|bunx|pnpx|uvx|dlx";
+
+fn agent_launch() -> String {
+    let agents = crate::ancestry::AGENT_PROGRAMS.join("|");
+    format!(
+        r#"(?:^|[;&|({{\n]|\$\(|`|\b(?:{LAUNCHERS})\b[^;&|\n]*?\s|\s-c\s*["'])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*/)?(?:{agents})(?:\s|$|[;&|)"'`])"#
+    )
+}
+
+fn launch_rule() -> Result<Rule, regex::Error> {
+    Ok(Rule {
+        re: Regex::new(&agent_launch())?,
+        reason: "starts another AI agent, whose prompt would not come from the user",
+        always: true,
+        unless_followed_by: Some(Regex::new(r"^\s*(--version|-v|--help|-h)\s*($|[;&|)])")?),
+    })
 }
 
 pub fn rules() -> Result<Vec<Rule>, regex::Error> {
@@ -12,6 +31,7 @@ pub fn rules() -> Result<Vec<Rule>, regex::Error> {
             re,
             reason,
             always: true,
+            unless_followed_by: None,
         })
     };
     let r = |re: &str, reason: &'static str| {
@@ -19,6 +39,7 @@ pub fn rules() -> Result<Vec<Rule>, regex::Error> {
             re,
             reason,
             always: false,
+            unless_followed_by: None,
         })
     };
     [
@@ -34,7 +55,7 @@ pub fn rules() -> Result<Vec<Rule>, regex::Error> {
             "touches ai-cant-comment config or the approval ledger",
         ),
         a(
-            r"\bai-cant-comment\s+(approve|init|install|grant|ledger|dotfiles)\b",
+            r"\bai-cant-comment\s+(approve|init|install|grant|ledger|dotfiles|hook)\b",
             "runs a human-only ai-cant-comment command",
         ),
         a(
@@ -91,16 +112,30 @@ pub fn rules() -> Result<Vec<Rule>, regex::Error> {
             r"managed-settings|/etc/claude-code|Application Support/ClaudeCode",
             "touches Claude Code managed settings",
         ),
+        a(
+            r"@anthropic-ai/claude-code|claude-code/cli\.m?js|@openai/codex|@google/gemini-cli",
+            "runs an AI agent from its package, whose prompt would not come from the user",
+        ),
     ]
     .into_iter()
+    .chain(std::iter::once(launch_rule()))
     .collect()
+}
+
+fn matches(rule: &Rule, command: &str) -> bool {
+    let Some(unless) = &rule.unless_followed_by else {
+        return rule.re.is_match(command);
+    };
+    rule.re
+        .find_iter(command)
+        .any(|m| !unless.is_match(command.get(m.end()..).unwrap_or("")))
 }
 
 pub fn check(command: &str, enabled: bool) -> Result<Option<&'static str>, regex::Error> {
     Ok(rules()?
         .into_iter()
         .filter(|r| enabled || r.always)
-        .find(|r| r.re.is_match(command))
+        .find(|r| matches(r, command))
         .map(|r| r.reason))
 }
 

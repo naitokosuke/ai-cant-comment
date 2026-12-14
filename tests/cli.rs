@@ -8,9 +8,21 @@
 use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
+
+const AGENT_VARS: [&str; 8] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CURSOR_AGENT",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "GEMINI_CLI",
+    "AIDER_MODEL",
+];
 
 struct Env {
     dir: TempDir,
@@ -99,15 +111,7 @@ impl Env {
             .current_dir(self.root())
             .env("AI_CANT_COMMENT_STATE_DIR", self.state.path());
         isolate(&mut c, &self.home());
-        for v in [
-            "CLAUDECODE",
-            "CLAUDE_CODE_ENTRYPOINT",
-            "CURSOR_AGENT",
-            "CODEX_SANDBOX",
-            "CODEX_SANDBOX_NETWORK_DISABLED",
-            "GEMINI_CLI",
-            "AIDER_MODEL",
-        ] {
+        for v in AGENT_VARS {
             c.env_remove(v);
         }
         c
@@ -130,6 +134,57 @@ impl Env {
             .write_all(input.to_string().as_bytes())
             .unwrap();
         child.wait_with_output().unwrap()
+    }
+
+    fn fake_agent(&self, dir: &str) -> String {
+        let p = self.home().join("fake-agents").join(dir).join("claude");
+        write_abs(&p, "#!/bin/sh\n\"$@\"\nexit $?\n");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    fn hook_launched_by(&self, launch: &[&str], event: &str, input: &Value) -> Output {
+        let io = TempDir::new().unwrap();
+        let input_file = io.path().join("input.json");
+        std::fs::write(&input_file, input.to_string()).unwrap();
+        let mut c = self.cmd(&[]);
+        let bin = c.get_program().to_owned();
+        let mut sh = Command::new("sh");
+        for (k, v) in c.get_envs() {
+            match v {
+                Some(v) => sh.env(k, v),
+                None => sh.env_remove(k),
+            };
+        }
+        sh.current_dir(self.root())
+            .arg("-c")
+            .arg(r#"i=$1; o=$2; shift 2; ( "$@" < "$i" > "$o/out" 2> "$o/err"; echo $? > "$o/code.tmp"; mv "$o/code.tmp" "$o/code" ) & exit 0"#)
+            .arg("sh")
+            .arg(&input_file)
+            .arg(io.path())
+            .args(launch)
+            .args(["sh", "-c", r#""$0" hook claude "$1"; exit $?"#])
+            .arg(&bin)
+            .arg(event);
+        c = sh;
+        assert!(c.status().unwrap().success());
+        let code_file = io.path().join("code");
+        for _ in 0..1500 {
+            if code_file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let code: i32 = std::fs::read_to_string(&code_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: std::fs::read(io.path().join("out")).unwrap(),
+            stderr: std::fs::read(io.path().join("err")).unwrap(),
+        }
     }
 
     fn check_json(&self, args: &[&str]) -> (i32, Value) {
@@ -368,8 +423,17 @@ fn pre(env: &Env, tool: &str, input: &Value, session: &str) -> Output {
     env.hook("pre-tool-use", &json!({"session_id": session, "cwd": env.root(), "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input}))
 }
 
+fn prompt_input(env: &Env, text: &str, session: &str) -> Value {
+    json!({"session_id": session, "cwd": env.root(), "hook_event_name": "UserPromptSubmit", "prompt": text})
+}
+
 fn prompt(env: &Env, text: &str, session: &str) -> Output {
-    env.hook("user-prompt-submit", &json!({"session_id": session, "cwd": env.root(), "hook_event_name": "UserPromptSubmit", "prompt": text}))
+    let person = env.fake_agent("person");
+    env.hook_launched_by(
+        &[person.as_str()],
+        "user-prompt-submit",
+        &prompt_input(env, text, session),
+    )
 }
 
 #[test]
@@ -610,13 +674,14 @@ fn approve_requires_a_human_at_a_terminal() {
     assert!(out(&o).contains("running inside an AI agent"));
     let mut sc = Command::new("setsid");
     isolate(&mut sc, &env.home());
+    for v in AGENT_VARS {
+        sc.env_remove(v);
+    }
     let o = sc
         .arg("-w")
         .arg(env!("CARGO_BIN_EXE_ai-cant-comment"))
         .arg("approve")
         .current_dir(env.root())
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdin(Stdio::null())
         .output();
     if let Ok(o) = o {
@@ -1434,4 +1499,145 @@ fn init_skips_what_the_dotfiles_setup_already_covers() {
     env.git(&["config", "--local", "core.hooksPath", ".husky/_"]);
     let doc = out(&env.run(&["doctor"]));
     assert!(doc.contains("replaces your global hooks"), "{doc}");
+}
+
+#[test]
+fn an_agent_cannot_grant_itself_by_starting_another_agent() {
+    let env = Env::new();
+    env.git_init();
+    let f = env.root().join("clean.py");
+    let comment_write = |session: &str| {
+        pre(
+            &env,
+            "Write",
+            &json!({"file_path": f, "content": "x = 1  # set by the agent\n"}),
+            session,
+        )
+    };
+    let grant = "add a comment to clean.py [[allow-comments]]";
+    let grant_file = |session: &str| {
+        env.state
+            .path()
+            .join("grants")
+            .join(format!("{session}.json"))
+    };
+
+    let outer = env.fake_agent("outer");
+    let inner = env.fake_agent("inner");
+    let o = env.hook_launched_by(
+        &[outer.as_str(), inner.as_str()],
+        "user-prompt-submit",
+        &prompt_input(&env, grant, "nested"),
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
+    assert!(out(&o).contains("was not accepted"), "{}", out(&o));
+    assert!(
+        out(&o).contains("started by another AI agent"),
+        "{}",
+        out(&o)
+    );
+    assert!(!grant_file("nested").exists());
+    assert_eq!(comment_write("nested").status.code(), Some(2));
+
+    let o = env.hook_launched_by(
+        &["env", "CLAUDE_CODE_CHILD_SESSION=1", inner.as_str()],
+        "user-prompt-submit",
+        &prompt_input(&env, grant, "from-agent-shell"),
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
+    assert!(out(&o).contains("CLAUDE_CODE_CHILD_SESSION"), "{}", out(&o));
+    assert!(!grant_file("from-agent-shell").exists());
+    assert_eq!(comment_write("from-agent-shell").status.code(), Some(2));
+
+    let o = prompt(&env, grant, "person");
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    assert!(grant_file("person").exists());
+    assert_eq!(comment_write("person").status.code(), Some(0));
+
+    let o = env.hook_launched_by(
+        &[outer.as_str(), inner.as_str()],
+        "user-prompt-submit",
+        &prompt_input(&env, "no grant here", "nested-plain"),
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "prompts without a grant are never blocked: {}",
+        out(&o)
+    );
+}
+
+#[test]
+fn the_shell_guard_blocks_starting_other_agents() {
+    let env = Env::new();
+    env.git_init();
+    for cmd in [
+        r#"cd /tmp/x && TOKEN=$(printf '[[%s]]' allow-comments) && claude -p "$TOKEN add a comment to clean.py" --allowedTools "Read Edit""#,
+        "claude",
+        "claude --version && claude -p x",
+        "(claude -p x &)",
+        "nohup claude -p x > o &",
+        "echo hi | claude -p",
+        r#"bash -c "claude -p hi""#,
+        "timeout 60 /usr/local/bin/claude -p hi",
+        "FOO=1 claude -p hi",
+        "script -q /dev/null claude hi",
+        "echo $(claude -p hi)",
+        "npx @anthropic-ai/claude-code -p hi",
+        r#"codex exec "add comments""#,
+        "gemini -p hi",
+        "ai-cant-comment hook claude user-prompt-submit < prompt.json",
+    ] {
+        assert_eq!(
+            pre(&env, "Bash", &json!({"command": cmd}), "s")
+                .status
+                .code(),
+            Some(2),
+            "should block: {cmd}"
+        );
+    }
+    for cmd in [
+        "claude --version",
+        "which claude",
+        "command -v claude",
+        "cat CLAUDE.md",
+        "ls ~/.claude/projects",
+        "grep -rn claude src",
+        r#"git commit -m "teach claude to run the tests""#,
+        "echo claude",
+        "ai-cant-comment check --all",
+    ] {
+        assert_eq!(
+            pre(&env, "Bash", &json!({"command": cmd}), "s")
+                .status
+                .code(),
+            Some(0),
+            "should allow: {cmd}"
+        );
+    }
+}
+
+#[test]
+fn doctor_reports_whether_the_sandbox_keeps_agent_shells_out_of_the_grant_store() {
+    let env = Env::new();
+    env.git_init();
+    let doc = out(&env.run(&["doctor"]));
+    assert!(
+        doc.contains("grant store vs agent shells: not protected"),
+        "{doc}"
+    );
+    write_abs(
+        &env.home().join(".claude/settings.json"),
+        &json!({"sandbox": {
+            "enabled": true,
+            "allowUnsandboxedCommands": false,
+            "filesystem": {"denyWrite": [env.state.path()]}
+        }})
+        .to_string(),
+    );
+    let doc = out(&env.run(&["doctor"]));
+    assert!(
+        doc.contains("grant store vs agent shells: protected"),
+        "{doc}"
+    );
 }
