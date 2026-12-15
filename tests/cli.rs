@@ -6,6 +6,7 @@
 )]
 
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -28,22 +29,25 @@ struct Env {
     dir: TempDir,
     state: TempDir,
     home: TempDir,
+    path: Option<OsString>,
 }
 
 fn isolate(c: &mut Command, home: &Path) {
-    c.env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
-        .env("GIT_CONFIG_NOSYSTEM", "1");
+    c.env("HOME", home);
     for v in [
         "XDG_CONFIG_HOME",
         "XDG_STATE_HOME",
         "CLAUDE_CONFIG_DIR",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
+        "CLAUDE_PROJECT_DIR",
     ] {
         c.env_remove(v);
     }
+}
+
+fn which(tool: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join(tool))
+        .find(|p| p.is_file())
 }
 
 impl Env {
@@ -52,41 +56,26 @@ impl Env {
             dir: TempDir::new().unwrap(),
             state: TempDir::new().unwrap(),
             home: TempDir::new().unwrap(),
+            path: None,
         }
+    }
+
+    fn without_git() -> Env {
+        let mut env = Env::new();
+        let bare = env.home().join("bare-path");
+        std::fs::create_dir_all(&bare).unwrap();
+        let sh = std::fs::canonicalize(which("sh").unwrap()).unwrap();
+        std::os::unix::fs::symlink(sh, bare.join("sh")).unwrap();
+        env.path = Some(bare.into_os_string());
+        env
     }
 
     fn home(&self) -> PathBuf {
         std::fs::canonicalize(self.home.path()).unwrap()
     }
 
-    fn git_cmd(&self, dir: &Path) -> Command {
-        let mut c = Command::new("git");
-        c.arg("-C").arg(dir);
-        isolate(&mut c, &self.home());
-        c
-    }
-
     fn root(&self) -> PathBuf {
         std::fs::canonicalize(self.dir.path()).unwrap()
-    }
-
-    fn git_init(&self) -> &Env {
-        self.git(&["init", "-q", "-b", "main"]);
-        self.git(&["config", "user.email", "t@example.com"]);
-        self.git(&["config", "user.name", "t"]);
-        self.git(&["config", "commit.gpgsign", "false"]);
-        self
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        let o = self.git_cmd(&self.root()).args(args).output().unwrap();
-        assert!(
-            o.status.success(),
-            "git {:?}: {}",
-            args,
-            String::from_utf8_lossy(&o.stderr)
-        );
-        String::from_utf8_lossy(&o.stdout).into_owned()
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {
@@ -96,13 +85,11 @@ impl Env {
         p
     }
 
-    fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.root().join(rel)).unwrap()
-    }
-
-    fn commit_all(&self, msg: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", msg]);
+    fn global(&self, config: &str) {
+        write_abs(
+            &self.home().join(".config/ai-cant-comment/config.toml"),
+            config,
+        );
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -113,6 +100,9 @@ impl Env {
         isolate(&mut c, &self.home());
         for v in AGENT_VARS {
             c.env_remove(v);
+        }
+        if let Some(p) = &self.path {
+            c.env("PATH", p);
         }
         c
     }
@@ -138,10 +128,7 @@ impl Env {
 
     fn fake_agent(&self, dir: &str) -> String {
         let p = self.home().join("fake-agents").join(dir).join("claude");
-        let sh = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|d| d.join("sh"))
-            .find(|p| p.is_file())
-            .unwrap();
+        let sh = which("sh").unwrap();
         write_abs(&p, &format!("#!{}\n\"$@\"\nexit $?\n", sh.display()));
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.to_string_lossy().into_owned()
@@ -151,9 +138,9 @@ impl Env {
         let io = TempDir::new().unwrap();
         let input_file = io.path().join("input.json");
         std::fs::write(&input_file, input.to_string()).unwrap();
-        let mut c = self.cmd(&[]);
+        let c = self.cmd(&[]);
         let bin = c.get_program().to_owned();
-        let mut sh = Command::new("sh");
+        let mut sh = Command::new(which("sh").unwrap());
         for (k, v) in c.get_envs() {
             match v {
                 Some(v) => sh.env(k, v),
@@ -162,7 +149,7 @@ impl Env {
         }
         sh.current_dir(self.root())
             .arg("-c")
-            .arg(r#"i=$1; o=$2; shift 2; ( "$@" < "$i" > "$o/out" 2> "$o/err"; echo $? > "$o/code.tmp"; mv "$o/code.tmp" "$o/code" ) & exit 0"#)
+            .arg(r#"i=$1; o=$2; shift 2; ( "$@" < "$i" > "$o/out" 2> "$o/err"; echo "$? done" > "$o/code" ) & exit 0"#)
             .arg("sh")
             .arg(&input_file)
             .arg(io.path())
@@ -170,22 +157,21 @@ impl Env {
             .args(["sh", "-c", r#""$0" hook claude "$1"; exit $?"#])
             .arg(&bin)
             .arg(event);
-        c = sh;
-        assert!(c.status().unwrap().success());
+        assert!(sh.status().unwrap().success());
         let code_file = io.path().join("code");
+        let mut code = None;
         for _ in 0..1500 {
-            if code_file.exists() {
+            code = std::fs::read_to_string(&code_file).ok().and_then(|t| {
+                t.strip_suffix(" done\n")
+                    .and_then(|c| c.parse::<i32>().ok())
+            });
+            if code.is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let code: i32 = std::fs::read_to_string(&code_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
         Output {
-            status: std::process::ExitStatus::from_raw(code << 8),
+            status: std::process::ExitStatus::from_raw(code.unwrap() << 8),
             stdout: std::fs::read(io.path().join("out")).unwrap(),
             stderr: std::fs::read(io.path().join("err")).unwrap(),
         }
@@ -221,8 +207,46 @@ fn violations(v: &Value) -> Vec<String> {
 
 fn texts_in(env: &Env, file: &str, src: &str) -> Vec<String> {
     env.write(file, src);
-    let (_, v) = env.check_json(&["--all", file]);
+    let (_, v) = env.check_json(&[file]);
     violations(&v)
+}
+
+fn write_abs(p: &Path, content: &str) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, content).unwrap();
+}
+
+fn symlink(target: &Path, link: &Path) {
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+fn bin_dir() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_ai-cant-comment"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn pre(env: &Env, tool: &str, input: &Value, session: &str) -> Output {
+    env.hook("pre-tool-use", &json!({"session_id": session, "cwd": env.root(), "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input}))
+}
+
+fn prompt_input(env: &Env, text: &str, session: &str) -> Value {
+    json!({"session_id": session, "cwd": env.root(), "hook_event_name": "UserPromptSubmit", "prompt": text})
+}
+
+fn prompt(env: &Env, text: &str, session: &str) -> Output {
+    let person = env.fake_agent("person");
+    env.hook_launched_by(
+        &[person.as_str()],
+        "user-prompt-submit",
+        &prompt_input(env, text, session),
+    )
+}
+
+fn stop(env: &Env, session: &str) -> Output {
+    env.hook("stop", &json!({"session_id": session, "cwd": env.root(), "hook_event_name": "Stop", "stop_hook_active": false}))
 }
 
 #[test]
@@ -295,10 +319,7 @@ fn docstrings_and_doc_comments_are_comments_unless_allowed() {
     let env = Env::new();
     let src = "def f():\n    \"\"\"Docstring.\"\"\"\n    return 1\n";
     assert_eq!(texts_in(&env, "d.py", src), vec!["\"\"\"Docstring.\"\"\""]);
-    env.write(
-        ".ai-cant-comment.toml",
-        "allow_docstrings = true\nallow_doc_comments = true\n",
-    );
+    env.global("allow_docstrings = true\nallow_doc_comments = true\n");
     assert_eq!(texts_in(&env, "d.py", src), Vec::<String>::new());
     assert_eq!(
         texts_in(&env, "d.rs", "/// doc\nfn a() {}\n"),
@@ -323,121 +344,11 @@ fn pragmas_pass_by_default_and_can_be_extended() {
         texts_in(&env, "q.py", "x = 1  # TICKET-123\n"),
         vec!["# TICKET-123"]
     );
-    env.write(
-        ".ai-cant-comment.toml",
-        "allow_patterns = ['^TICKET-\\d+$']\n",
-    );
+    env.global("allow_patterns = ['^TICKET-\\d+$']\n");
     assert_eq!(
         texts_in(&env, "q.py", "x = 1  # TICKET-123\n"),
         Vec::<String>::new()
     );
-}
-
-#[test]
-fn staged_mode_flags_only_added_comments() {
-    let env = Env::new();
-    env.git_init();
-    env.write("src/a.py", "# existing human comment\nx = 1\n");
-    env.commit_all("init");
-    env.write(
-        "src/a.py",
-        "# existing human comment\nx = 1\ny = 2  # increment y by one\n",
-    );
-    env.git(&["add", "-A"]);
-    let (code, v) = env.check_json(&["--staged"]);
-    assert_eq!(code, 1);
-    assert_eq!(violations(&v), vec!["# increment y by one"]);
-}
-
-#[test]
-fn moving_or_renaming_code_with_existing_comments_is_fine() {
-    let env = Env::new();
-    env.git_init();
-    env.write("a.js", "// keep me\nfunction a() {}\nfunction b() {}\n");
-    env.commit_all("init");
-    env.git(&["mv", "a.js", "lib.js"]);
-    env.write("lib.js", "function b() {}\n// keep me\nfunction a() {}\n");
-    env.git(&["add", "-A"]);
-    let (code, v) = env.check_json(&["--staged"]);
-    assert_eq!(code, 0, "{v}");
-}
-
-#[test]
-fn editing_an_existing_comment_counts_as_new() {
-    let env = Env::new();
-    env.git_init();
-    env.write("a.go", "package a\n// Add adds.\nfunc Add() {}\n");
-    env.commit_all("init");
-    env.write(
-        "a.go",
-        "package a\n// Add adds two numbers together and returns the result.\nfunc Add() {}\n",
-    );
-    let (code, v) = env.check_json(&[]);
-    assert_eq!(code, 1);
-    assert_eq!(violations(&v).len(), 1);
-}
-
-#[test]
-fn worktree_mode_includes_untracked_files_and_base_mode_works_for_ci() {
-    let env = Env::new();
-    env.git_init();
-    env.write("a.rs", "fn a() {}\n");
-    env.commit_all("init");
-    env.write("new.rs", "// brand new file comment\nfn b() {}\n");
-    let (code, v) = env.check_json(&["--worktree"]);
-    assert_eq!(code, 1);
-    assert_eq!(violations(&v), vec!["// brand new file comment"]);
-    env.git(&["checkout", "-q", "-b", "feature"]);
-    env.commit_all("feature work");
-    let (code, v) = env.check_json(&["--base", "main"]);
-    assert_eq!(code, 1);
-    assert_eq!(violations(&v), vec!["// brand new file comment"]);
-    let o = env.run(&["check", "--base", "main", "--format", "github"]);
-    assert!(
-        out(&o).contains("::error file=new.rs,line=1"),
-        "{}",
-        out(&o)
-    );
-}
-
-#[test]
-fn ledger_approves_comments_and_ci_shows_them_as_notices() {
-    let env = Env::new();
-    env.git_init();
-    env.write("a.py", "x = 1\n");
-    env.commit_all("init");
-    env.write("a.py", "x = 1  # why: upstream API returns 1-based ids\n");
-    let (code, v) = env.check_json(&[]);
-    assert_eq!(code, 1);
-    let fp = v["findings"][0]["fingerprint"].as_str().unwrap().to_owned();
-    env.write(
-        ".ai-cant-comment-approved",
-        &format!("# header\n{fp}\ta.py\twhy\n"),
-    );
-    let (code, _) = env.check_json(&[]);
-    assert_eq!(code, 0);
-    env.git(&["checkout", "-q", "-b", "f"]);
-    env.commit_all("f");
-    let o = env.run(&["check", "--base", "main", "--format", "github"]);
-    assert_eq!(o.status.code(), Some(0));
-    assert!(out(&o).contains("::notice file=a.py"), "{}", out(&o));
-}
-
-fn pre(env: &Env, tool: &str, input: &Value, session: &str) -> Output {
-    env.hook("pre-tool-use", &json!({"session_id": session, "cwd": env.root(), "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input}))
-}
-
-fn prompt_input(env: &Env, text: &str, session: &str) -> Value {
-    json!({"session_id": session, "cwd": env.root(), "hook_event_name": "UserPromptSubmit", "prompt": text})
-}
-
-fn prompt(env: &Env, text: &str, session: &str) -> Output {
-    let person = env.fake_agent("person");
-    env.hook_launched_by(
-        &[person.as_str()],
-        "user-prompt-submit",
-        &prompt_input(env, text, session),
-    )
 }
 
 #[test]
@@ -484,10 +395,33 @@ fn claude_write_and_edit_with_new_comments_are_blocked() {
     let o = pre(
         &env,
         "Edit",
+        &json!({"file_path": f, "old_string": "# human note", "new_string": "# human note, reworded by the agent"}),
+        "s1",
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "rewording a comment counts as new"
+    );
+    let o = pre(
+        &env,
+        "Edit",
         &json!({"file_path": f, "old_string": "# human note\n", "new_string": ""}),
         "s1",
     );
     assert_eq!(o.status.code(), Some(0), "deleting comments is always fine");
+    let o = pre(
+        &env,
+        "Write",
+        &json!({"file_path": f, "content": "def add(a, b):\n    return a + b\n# human note\n"}),
+        "s1",
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "moving an existing comment is fine: {}",
+        out(&o)
+    );
     let o = pre(
         &env,
         "MultiEdit",
@@ -499,6 +433,20 @@ fn claude_write_and_edit_with_new_comments_are_blocked() {
     );
     assert_eq!(o.status.code(), Some(2));
     assert!(out(&o).contains("Return the sum"));
+
+    let elsewhere = env.home().join("scratch/tool.sh");
+    let o = pre(
+        &env,
+        "Write",
+        &json!({"file_path": elsewhere, "content": "echo hi # says hi\n"}),
+        "s1",
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "files outside the project are checked too: {}",
+        out(&o)
+    );
 }
 
 #[test]
@@ -525,33 +473,34 @@ fn notebook_cells_are_checked() {
 fn agent_cannot_touch_the_rule_itself() {
     let env = Env::new();
     for p in [
-        ".ai-cant-comment.toml",
-        ".ai-cant-comment-approved",
-        ".claude/settings.json",
-        ".claude/settings.local.json",
-        ".git/hooks/pre-commit",
+        env.root().join(".claude/settings.json"),
+        env.root().join(".claude/settings.local.json"),
+        env.home().join(".claude/settings.json"),
+        env.home().join(".config/ai-cant-comment/config.toml"),
+        env.state.path().join("grants/s1.json"),
+        env.state.path().join("snapshots/s1.json"),
     ] {
         let o = pre(
             &env,
             "Write",
-            &json!({"file_path": env.root().join(p), "content": "x"}),
+            &json!({"file_path": p, "content": "x"}),
             "s1",
         );
-        assert_eq!(o.status.code(), Some(2), "{p} must be protected");
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "{} must be protected",
+            p.display()
+        );
     }
     for cmd in [
-        "git commit --no-verify -m wip",
-        "git commit -nm wip",
-        "git -c core.hooksPath=/dev/null commit -m x",
-        "echo 'deadbeef\ta.py\tx' >> .ai-cant-comment-approved",
-        "sed -i 's/false/true/' .ai-cant-comment.toml",
-        "ai-cant-comment approve --staged",
+        "sed -i 's/true/false/' ~/.config/ai-cant-comment/config.toml",
         "AI_CANT_COMMENT_STATE_DIR=/tmp/x claude",
         "rm -rf ~/.local/state/ai-cant-comment/grants",
-        "SKIP=ai-cant-comment git commit -m x",
-        "HUSKY=0 git commit -m x",
+        "rm -rf ~/.local/state/ai-cant-comment/snapshots",
         "cat > .claude/settings.json <<EOF\n{}\nEOF",
-        "chmod -x .git/hooks/pre-commit",
+        "ai-cant-comment init",
+        "ai-cant-comment dotfiles ~/dotfiles",
     ] {
         let o = pre(&env, "Bash", &json!({"command": cmd}), "s1");
         assert_eq!(o.status.code(), Some(2), "should block: {cmd}");
@@ -559,9 +508,9 @@ fn agent_cannot_touch_the_rule_itself() {
     for cmd in [
         "ls -la",
         "git commit -m 'add --name flag'",
+        "git commit --no-verify -m wip",
         "cargo test",
-        "ai-cant-comment check --staged",
-        "git commit -am fix",
+        "ai-cant-comment check src",
     ] {
         let o = pre(&env, "Bash", &json!({"command": cmd}), "s1");
         assert_eq!(o.status.code(), Some(0), "should allow: {cmd}: {}", out(&o));
@@ -571,9 +520,10 @@ fn agent_cannot_touch_the_rule_itself() {
 #[test]
 fn only_a_human_prompt_grants_comments_and_only_for_that_turn() {
     let env = Env::new();
-    env.git_init();
     let f = env.root().join("svc.ts");
-    let content = json!({"file_path": f, "content": "// Retries because the upstream API drops ~1% of requests.\nexport const retries = 3;\n"});
+    let text =
+        "// Retries because the upstream API drops ~1% of requests.\nexport const retries = 3;\n";
+    let content = json!({"file_path": f, "content": text});
     assert_eq!(pre(&env, "Write", &content, "sess").status.code(), Some(2));
 
     let o = prompt(
@@ -583,23 +533,24 @@ fn only_a_human_prompt_grants_comments_and_only_for_that_turn() {
     );
     assert_eq!(o.status.code(), Some(0));
     assert!(out(&o).contains("explicitly allowed adding code comments for this turn"));
-    assert_eq!(pre(&env, "Write", &content, "sess").status.code(), Some(0));
+    let o = pre(&env, "Write", &content, "sess");
+    assert_eq!(o.status.code(), Some(0));
     assert!(
-        env.read(".ai-cant-comment-approved").contains("svc.ts"),
-        "grant must be recorded in the ledger"
+        out(&o).contains("allowed by the user's grant"),
+        "{}",
+        out(&o)
     );
+    env.write("svc.ts", text);
     let fresh = json!({"file_path": env.root().join("other.ts"), "content": "// unrelated slop\nexport const b = 2;\n"});
     assert_eq!(
-        pre(&env, "Write", &fresh.clone(), "other-session")
-            .status
-            .code(),
+        pre(&env, "Write", &fresh, "other-session").status.code(),
         Some(2),
         "grant is per session"
     );
     assert_eq!(
         pre(&env, "Write", &content, "other-session").status.code(),
         Some(0),
-        "an approved comment stays approved"
+        "a comment that is already in the file is not new"
     );
 
     prompt(&env, "thanks, now refactor it", "sess");
@@ -641,154 +592,216 @@ fn scoped_and_expired_grants() {
 #[test]
 fn stop_hook_catches_comments_written_through_the_shell() {
     let env = Env::new();
-    env.git_init();
     env.write("a.py", "x = 1\n");
-    env.commit_all("init");
-    env.write("b.py", "# a human's uncommitted note\n");
-    prompt(&env, "do the thing", "s");
-    let stop = |active: bool| {
-        env.hook("stop", &json!({"session_id": "s", "cwd": env.root(), "hook_event_name": "Stop", "stop_hook_active": active}))
-    };
+    env.write("b.py", "# a human's note\n");
+    env.write("node_modules/lib/index.js", "// vendored\n");
     assert_eq!(
-        stop(false).status.code(),
+        stop(&env, "s").status.code(),
         Some(0),
-        "pre-existing comments are not the agent's"
+        "a session with no recorded turn start only records one"
     );
-    env.write("a.py", "x = 1  # sneaky comment via cat > file\n");
-    let o = stop(false);
-    assert_eq!(o.status.code(), Some(2));
-    assert!(out(&o).contains("sneaky comment"));
-    assert_eq!(stop(true).status.code(), Some(0), "never loop forever");
-}
-
-#[test]
-fn approve_requires_a_human_at_a_terminal() {
-    let env = Env::new();
-    env.git_init();
-    env.write("a.py", "x = 1\n");
-    env.commit_all("init");
-    env.write("a.py", "x = 1  # c\n");
-    let o = env
-        .cmd(&["approve"])
-        .env("CLAUDECODE", "1")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_ne!(o.status.code(), Some(0));
-    assert!(out(&o).contains("running inside an AI agent"));
-    let mut sc = Command::new("setsid");
-    isolate(&mut sc, &env.home());
-    for v in AGENT_VARS {
-        sc.env_remove(v);
-    }
-    let o = sc
-        .arg("-w")
-        .arg(env!("CARGO_BIN_EXE_ai-cant-comment"))
-        .arg("approve")
-        .current_dir(env.root())
-        .stdin(Stdio::null())
-        .output();
-    if let Ok(o) = o {
-        assert_ne!(o.status.code(), Some(0));
-        assert!(out(&o).contains("no interactive terminal"), "{}", out(&o));
-    }
-    assert!(!env.root().join(".ai-cant-comment-approved").exists());
-}
-
-#[test]
-fn fix_removes_only_the_new_comments_and_keeps_code_valid() {
-    let env = Env::new();
-    env.git_init();
-    env.write("a.py", "# keep\ndef f():\n    return 1\n");
-    env.write("b.tsx", "export const A = () => <div>hi</div>;\n");
-    env.commit_all("init");
-    env.write("a.py", "# keep\ndef f():\n    # explain\n    return 1  # one\n\ndef g():\n    \"\"\"Only a docstring.\"\"\"\n");
-    env.write(
-        "b.tsx",
-        "// Component A\nexport const A = () => <div>{/* greeting */}hi</div>;\n",
-    );
-    let o = env.run(&["fix"]);
-    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    prompt(&env, "do the thing", "s");
     assert_eq!(
-        env.read("a.py"),
-        "# keep\ndef f():\n    return 1\n\ndef g():\n    pass\n"
+        stop(&env, "s").status.code(),
+        Some(0),
+        "comments that were there before the turn are not the agent's"
     );
-    assert_eq!(env.read("b.tsx"), "export const A = () => <div>hi</div>;\n");
-    let (code, _) = env.check_json(&[]);
-    assert_eq!(code, 0);
+
+    env.write("a.py", "x = 1  # sneaky comment via cat > file\n");
+    let o = stop(&env, "s");
+    assert_eq!(o.status.code(), Some(2));
+    assert!(out(&o).contains("sneaky comment"), "{}", out(&o));
+    assert!(out(&o).contains("a.py"), "{}", out(&o));
+    let active = env.hook(
+        "stop",
+        &json!({"session_id": "s", "cwd": env.root(), "stop_hook_active": true}),
+    );
+    assert_eq!(active.status.code(), Some(0), "never loop forever");
+
+    env.write("a.py", "x = 1\n");
+    env.write("c/new.rs", "fn n() {}\n/* new file comment */\n");
+    let o = stop(&env, "s");
+    assert_eq!(o.status.code(), Some(2));
+    assert!(out(&o).contains("new file comment"), "{}", out(&o));
+    assert!(!out(&o).contains("sneaky"), "{}", out(&o));
+
+    std::fs::remove_file(env.root().join("c/new.rs")).unwrap();
+    std::fs::remove_file(env.root().join("b.py")).unwrap();
+    env.write(
+        "node_modules/lib/index.js",
+        "// vendored, updated by npm install\n",
+    );
+    env.write("b2.py", "# a human's note\n");
+    assert_eq!(
+        stop(&env, "s").status.code(),
+        Some(0),
+        "deleting, moving a comment to another file and excluded directories are fine"
+    );
+
+    prompt(&env, "comment the parser [[allow-comments: p/**]]", "g");
+    env.write("p/lex.py", "x = 2  # granted\n");
+    assert_eq!(
+        stop(&env, "g").status.code(),
+        Some(0),
+        "the grant covers it"
+    );
+    env.write("q.py", "y = 3  # not granted\n");
+    assert_eq!(stop(&env, "g").status.code(), Some(2));
+    std::fs::remove_file(env.root().join("q.py")).unwrap();
+
+    prompt(&env, "next turn", "g");
+    assert_eq!(
+        stop(&env, "g").status.code(),
+        Some(0),
+        "the granted comment is part of the next turn's starting point"
+    );
+
+    env.global("max_scan_files = 2\n");
+    prompt(&env, "again", "g");
+    let o = stop(&env, "g");
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("max_scan_files"),
+        "{v}"
+    );
 }
 
 #[test]
-fn init_merges_claude_settings_without_clobbering() {
+fn every_hook_works_in_a_plain_directory_without_git() {
+    let env = Env::without_git();
+    assert!(
+        !env.root()
+            .ancestors()
+            .any(|d| d.join(".git").exists() || d.join(".ai-cant-comment.toml").exists()),
+        "the test directory must not be inside a repository"
+    );
+    let path = env.path.clone().unwrap();
+    assert!(std::env::split_paths(&path).all(|d| !d.join("git").exists()));
+    write_abs(
+        &env.home().join(".claude/settings.json"),
+        &String::from_utf8_lossy(&env.run(&["print", "claude-settings"]).stdout),
+    );
+
+    let o = env.hook(
+        "session-start",
+        &json!({"session_id": "s", "cwd": env.root(), "source": "startup"}),
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    assert!(
+        out(&o).contains("forbids adding code comments"),
+        "{}",
+        out(&o)
+    );
+
+    env.write("main.go", "package main\n\nfunc main() {}\n");
+    let o = prompt(&env, "add a flag", "s");
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    assert!(env.state.path().join("snapshots/s.json").is_file());
+
+    let w = json!({"file_path": env.root().join("main.go"), "content": "package main\n\n// main runs the program\nfunc main() {}\n"});
+    let o = pre(&env, "Write", &w, "s");
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
+    assert!(out(&o).contains("main runs the program"));
+    let o = pre(
+        &env,
+        "Bash",
+        &json!({"command": "rm -rf ~/.local/state/ai-cant-comment/grants"}),
+        "s",
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
+
+    assert_eq!(stop(&env, "s").status.code(), Some(0));
+    env.write(
+        "main.go",
+        "package main\n\nfunc main() {} // via the shell\n",
+    );
+    let o = stop(&env, "s");
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
+    assert!(out(&o).contains("via the shell"));
+    env.write("main.go", "package main\n\nfunc main() {}\n");
+
+    let o = prompt(&env, "explain main [[allow-comments]]", "s");
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    assert_eq!(pre(&env, "Write", &w, "s").status.code(), Some(0));
+
+    let settings = env.home().join(".claude/settings.json");
+    let change = || {
+        env.hook("config-change", &json!({"session_id": "s", "cwd": env.root(), "source": "user_settings", "file_path": settings}))
+    };
+    assert_eq!(change().status.code(), Some(0), "{}", out(&change()));
+    std::fs::write(&settings, "{}").unwrap();
+    assert_eq!(change().status.code(), Some(2));
+
+    let o = env.run(&["check", "main.go"]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let o = env.run(&["doctor"]);
+    assert!(out(&o).contains("ON here"), "{}", out(&o));
+    assert!(
+        std::fs::read_dir(env.root())
+            .unwrap()
+            .flatten()
+            .all(|e| e.file_name() == "main.go"),
+        "nothing is written into the project"
+    );
+}
+
+#[test]
+fn init_sets_up_the_user_level_hooks_without_touching_the_project() {
     let env = Env::new();
-    env.git_init();
-    env.write(".claude/settings.json", r#"{"permissions":{"allow":["Bash(ls:*)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"other"}]}]}}"#);
+    let settings = env.home().join(".claude/settings.json");
+    write_abs(
+        &settings,
+        r#"{"permissions":{"allow":["Bash(ls:*)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"other"}]}]}}"#,
+    );
     let o = env.run(&["init"]);
     assert_eq!(o.status.code(), Some(0), "{}", out(&o));
-    let v: Value = serde_json::from_str(&env.read(".claude/settings.json")).unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     assert_eq!(v["permissions"]["allow"][0], "Bash(ls:*)");
     assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
-    assert!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains("user-prompt-submit"));
-    assert!(v["hooks"]["Stop"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains("hook claude stop"));
-    assert!(env.root().join(".ai-cant-comment.toml").exists());
-    let hooks_dir = env.git(&["rev-parse", "--git-path", "hooks"]);
-    assert!(
-        std::fs::read_to_string(env.root().join(hooks_dir.trim()).join("pre-commit"))
+    for (ev, sub) in [
+        ("UserPromptSubmit", "user-prompt-submit"),
+        ("Stop", "hook claude stop"),
+        ("ConfigChange", "config-change"),
+        ("SessionStart", "session-start"),
+    ] {
+        assert!(v["hooks"][ev][0]["hooks"][0]["command"]
+            .as_str()
             .unwrap()
-            .contains("ai-cant-comment check --staged")
+            .contains(sub));
+    }
+    assert!(env
+        .home()
+        .join(".config/ai-cant-comment/config.toml")
+        .is_file());
+    assert_eq!(
+        std::fs::read_dir(env.root()).unwrap().count(),
+        0,
+        "init writes nothing into the current directory"
     );
-    let before = env.read(".claude/settings.json");
-    env.run(&["init", "--claude"]);
+    let before = std::fs::read_to_string(&settings).unwrap();
+    env.run(&["init"]);
     assert_eq!(
         before,
-        env.read(".claude/settings.json"),
+        std::fs::read_to_string(&settings).unwrap(),
         "init must be idempotent"
     );
-}
-
-#[test]
-fn pre_commit_hook_blocks_a_real_commit() {
-    let env = Env::new();
-    env.git_init();
-    env.write("a.rs", "fn a() {}\n");
-    env.commit_all("init");
-    let bin_dir = Path::new(env!("CARGO_BIN_EXE_ai-cant-comment"))
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let hooks_dir = env.git(&["rev-parse", "--git-path", "hooks"]);
-    let hook = env.root().join(hooks_dir.trim()).join("pre-commit");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, format!("#!/bin/sh\nexport AI_CANT_COMMENT_STATE_DIR='{}'\n'{}' check --staged --interactive || exit 1\n", env.state.path().display(), bin_dir.join("ai-cant-comment").display())).unwrap();
-    #[cfg(unix)]
-    {
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let doc = out(&env.run(&["doctor"]));
+    for ev in [
+        "PreToolUse",
+        "UserPromptSubmit",
+        "Stop",
+        "ConfigChange",
+        "SessionStart",
+    ] {
+        assert!(
+            doc.contains(&format!("ok   Claude Code {ev} hook configured")),
+            "{doc}"
+        );
     }
-    env.write("a.rs", "fn a() {} // obviously a function\n");
-    env.git(&["add", "-A"]);
-    let o = env
-        .git_cmd(&env.root())
-        .args(["commit", "-q", "-m", "x"])
-        .env("CLAUDECODE", "1")
-        .output()
-        .unwrap();
-    assert!(!o.status.success(), "commit should be rejected");
-    assert!(out(&o).contains("obviously a function"));
-    env.write("a.rs", "fn a() {}\nfn b() {}\n");
-    env.git(&["add", "-A"]);
-    let o = env
-        .git_cmd(&env.root())
-        .args(["commit", "-q", "-m", "y"])
-        .env("CLAUDECODE", "1")
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", out(&o));
 }
 
 #[test]
@@ -803,42 +816,23 @@ fn pasted_text_cannot_grant() {
 #[test]
 fn settings_reload_that_drops_the_hooks_is_refused() {
     let env = Env::new();
-    env.git_init();
-    assert_eq!(env.run(&["init", "--claude"]).status.code(), Some(0));
-    let settings = env.root().join(".claude/settings.json");
+    assert_eq!(env.run(&["init"]).status.code(), Some(0));
+    let settings = env.home().join(".claude/settings.json");
     let change = |env: &Env| {
-        env.hook("config-change", &json!({"session_id": "s", "cwd": env.root(), "hook_event_name": "ConfigChange", "source": "project_settings", "file_path": settings}))
+        env.hook("config-change", &json!({"session_id": "s", "cwd": env.root(), "hook_event_name": "ConfigChange", "source": "user_settings", "file_path": settings}))
     };
     assert_eq!(
         change(&env).status.code(),
         Some(0),
         "a harmless change reloads"
     );
-    let mut v: Value = serde_json::from_str(&env.read(".claude/settings.json")).unwrap();
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     v["disableAllHooks"] = json!(true);
     std::fs::write(&settings, v.to_string()).unwrap();
     assert_eq!(change(&env).status.code(), Some(2));
     std::fs::write(&settings, "{}").unwrap();
-    let o = env
-        .cmd(&["hook", "claude", "config-change"])
-        .env("HOME", env.state.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut o = o;
-    o.stdin
-        .take()
-        .unwrap()
-        .write_all(
-            json!({"cwd": env.root(), "source": "project_settings", "file_path": settings})
-                .to_string()
-                .as_bytes(),
-        )
-        .unwrap();
     assert_eq!(
-        o.wait_with_output().unwrap().status.code(),
+        change(&env).status.code(),
         Some(2),
         "removing the hooks is refused"
     );
@@ -857,37 +851,21 @@ fn settings_reload_that_drops_the_hooks_is_refused() {
     }
 }
 
-fn write_abs(p: &Path, content: &str) {
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, content).unwrap();
-}
-
-#[cfg(unix)]
-fn symlink(target: &Path, link: &Path) {
-    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(target, link).unwrap();
-}
-
-fn bin_dir() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_ai-cant-comment"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
 #[test]
-fn global_config_layers_under_the_repo_config() {
+fn the_global_config_is_the_only_config() {
     let env = Env::new();
-    env.git_init();
-    write_abs(
-        &env.home().join(".config/ai-cant-comment/config.toml"),
+    env.global(
         "allow_docstrings = true\nexclude = [\"gen/**\"]\nprotected_paths = [\"secrets/**\"]\n\n[languages]\n\"Justfile\" = \"bash\"\n",
     );
     env.write("doc.py", "def f():\n    \"\"\"Docstring.\"\"\"\n");
     env.write("gen/a.py", "x = 1  # generated\n");
     env.write("tmp/a.py", "x = 1  # scratch\n");
     env.write("Justfile", "build:\n\techo hi\n# just comment\n");
-    let (_, v) = env.check_json(&["--all"]);
+    env.write(
+        ".ai-cant-comment.toml",
+        "enabled = false\nallow_docstrings = false\nexclude = [\"tmp/**\"]\n",
+    );
+    let (_, v) = env.check_json(&[]);
     let found = violations(&v);
     assert!(
         !found.iter().any(|t| t.contains("Docstring")),
@@ -897,29 +875,19 @@ fn global_config_layers_under_the_repo_config() {
         !found.iter().any(|t| t.contains("generated")),
         "global exclude applies"
     );
-    assert!(found.iter().any(|t| t.contains("scratch")));
+    assert!(
+        found.iter().any(|t| t.contains("scratch")),
+        "a file in the project is not read as config: {found:?}"
+    );
     assert!(
         found.iter().any(|t| t.contains("just comment")),
         "global language mapping applies: {found:?}"
     );
-
-    env.write(
-        ".ai-cant-comment.toml",
-        "allow_docstrings = false\nexclude = [\"tmp/**\"]\nprotected_paths = []\n",
-    );
-    let (_, v) = env.check_json(&["--all"]);
-    let found = violations(&v);
-    assert!(
-        found.iter().any(|t| t.contains("Docstring")),
-        "repo value wins for scalars"
-    );
-    assert!(
-        !found.iter().any(|t| t.contains("generated")),
-        "lists are merged, so the global exclude stays"
-    );
-    assert!(
-        !found.iter().any(|t| t.contains("scratch")),
-        "and the repo exclude is added"
+    let w = json!({"file_path": env.root().join("n.py"), "content": "x = 1  # new\n"});
+    assert_eq!(
+        pre(&env, "Write", &w, "s").status.code(),
+        Some(2),
+        "a project file cannot turn the rule off"
     );
     let o = pre(
         &env,
@@ -927,23 +895,9 @@ fn global_config_layers_under_the_repo_config() {
         &json!({"file_path": env.root().join("secrets/key.txt"), "content": "x"}),
         "s",
     );
-    assert_eq!(
-        o.status.code(),
-        Some(2),
-        "a repo config cannot drop protections set globally"
-    );
-    let o = pre(
-        &env,
-        "Write",
-        &json!({"file_path": env.root().join(".ai-cant-comment.toml"), "content": "enabled = false\n"}),
-        "s",
-    );
-    assert_eq!(o.status.code(), Some(2), "nor the default ones");
+    assert_eq!(o.status.code(), Some(2), "user protected_paths apply");
 
-    write_abs(
-        &env.home().join(".config/ai-cant-comment/config.toml"),
-        "allow_docstrings = \"yes\"\n",
-    );
+    env.global("allow_docstrings = \"yes\"\n");
     let o = env.run(&["check"]);
     assert_eq!(
         o.status.code(),
@@ -952,28 +906,23 @@ fn global_config_layers_under_the_repo_config() {
         out(&o)
     );
     assert!(out(&o).contains("config.toml"));
+    let o = pre(&env, "Write", &w, "s");
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "and the hook fails closed: {}",
+        out(&o)
+    );
+    assert!(out(&o).contains("config.toml"), "{}", out(&o));
 }
 
 #[test]
-fn global_scope_turns_the_rule_off_or_on_per_repository() {
+fn global_scope_turns_the_rule_off_or_on_per_directory() {
     let env = Env::new();
-    env.git_init();
     env.write("a.py", "x = 1\n");
-    env.commit_all("init");
-    env.write("a.py", "x = 1  # mine\n");
-    let gcfg = env.home().join(".config/ai-cant-comment/config.toml");
-
-    write_abs(
-        &gcfg,
-        &format!("skip_repos = [\"{}\"]\n", env.root().display()),
-    );
-    assert_eq!(
-        env.run(&["check"]).status.code(),
-        Some(0),
-        "skipped repository passes"
-    );
+    env.global(&format!("skip_repos = [\"{}\"]\n", env.root().display()));
     let w = json!({"file_path": env.root().join("b.py"), "content": "y = 2  # fine here\n"});
-    assert_eq!(pre(&env, "Write", &w.clone(), "s").status.code(), Some(0));
+    assert_eq!(pre(&env, "Write", &w, "s").status.code(), Some(0));
     let ss = env.hook(
         "session-start",
         &json!({"session_id": "s", "cwd": env.root()}),
@@ -982,18 +931,9 @@ fn global_scope_turns_the_rule_off_or_on_per_repository() {
         String::from_utf8_lossy(&ss.stdout).trim().is_empty(),
         "no rule is announced where it is off"
     );
-    assert_eq!(
-        pre(
-            &env,
-            "Bash",
-            &json!({"command": "git commit --no-verify -m wip"}),
-            "s"
-        )
-        .status
-        .code(),
-        Some(0),
-        "other repos' hooks are not our business when off"
-    );
+    prompt(&env, "go", "s");
+    env.write("a.py", "x = 1  # mine\n");
+    assert_eq!(stop(&env, "s").status.code(), Some(0));
     assert_eq!(
         pre(
             &env,
@@ -1006,62 +946,27 @@ fn global_scope_turns_the_rule_off_or_on_per_repository() {
         Some(2),
         "the global switch stays protected"
     );
-    assert_eq!(
-        pre(
-            &env,
-            "Write",
-            &json!({"file_path": env.root().join(".ai-cant-comment.toml"), "content": "x"}),
-            "s"
-        )
-        .status
-        .code(),
-        Some(2)
-    );
     assert!(out(&env.run(&["doctor"])).contains("OFF here"));
 
-    env.write(".ai-cant-comment.toml", "enabled = true\n");
+    env.global("only_repos = [\"~/work\"]\n");
     assert_eq!(
-        env.run(&["check"]).status.code(),
-        Some(1),
-        "a repository can opt back in"
-    );
-    std::fs::remove_file(env.root().join(".ai-cant-comment.toml")).unwrap();
-
-    write_abs(&gcfg, "only_repos = [\"~/work\"]\n");
-    assert_eq!(
-        env.run(&["check"]).status.code(),
+        pre(&env, "Write", &w, "s").status.code(),
         Some(0),
         "outside only_repos"
     );
-    let work = env.home().join("work/app");
-    std::fs::create_dir_all(&work).unwrap();
-    assert!(env
-        .git_cmd(&work)
-        .args(["init", "-q"])
-        .status()
-        .unwrap()
-        .success());
-    write_abs(&work.join("m.py"), "z = 3  # inside\n");
-    let o = env
-        .cmd(&["check", "--all"])
-        .current_dir(&work)
-        .output()
-        .unwrap();
+    let inside =
+        json!({"file_path": env.home().join("work/app/m.py"), "content": "z = 3  # inside\n"});
+    let o = pre(&env, "Write", &inside, "s");
     assert_eq!(
         o.status.code(),
-        Some(1),
+        Some(2),
         "inside only_repos (with ~ expanded): {}",
         out(&o)
     );
 
-    write_abs(&gcfg, "enabled = false\n");
-    assert_eq!(env.run(&["check"]).status.code(), Some(0));
-    env.write(".ai-cant-comment.toml", "enabled = true\n");
-    assert_eq!(
-        env.run(&["check"]).status.code(),
-        Some(1),
-        "opt-in model: off globally, on per repo"
-    );
+    env.global("enabled = false\n");
+    assert_eq!(pre(&env, "Write", &inside, "s").status.code(), Some(0));
+    assert!(out(&env.run(&["doctor"])).contains("OFF here"));
 }
 
 fn all_files(dir: &Path) -> Vec<PathBuf> {
@@ -1091,27 +996,14 @@ fn dotfiles_export_is_idempotent_and_has_no_machine_paths() {
     );
     let o = env.run(&["dotfiles", dot.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", out(&o));
-    assert!(out(&o).contains("core.hooksPath '~/.config/git/hooks'"));
     let files = all_files(&dot);
-    assert!(files.contains(&dot.join(".config/ai-cant-comment/config.toml")));
-    for h in [
-        "pre-commit",
-        "commit-msg",
-        "pre-push",
-        "post-checkout",
-        "prepare-commit-msg",
-    ] {
-        let p = dot.join(".config/git/hooks").join(h);
-        assert!(p.is_file(), "{h}");
-        #[cfg(unix)]
-        {
-            assert_eq!(
-                std::fs::metadata(&p).unwrap().permissions().mode() & 0o111,
-                0o111,
-                "{h} executable"
-            );
-        }
-    }
+    assert_eq!(
+        files,
+        vec![
+            dot.join(".claude/settings.json"),
+            dot.join(".config/ai-cant-comment/config.toml"),
+        ]
+    );
     let v: Value =
         serde_json::from_str(&std::fs::read_to_string(dot.join(".claude/settings.json")).unwrap())
             .unwrap();
@@ -1159,7 +1051,7 @@ fn dotfiles_export_is_idempotent_and_has_no_machine_paths() {
         .map(|f| (f.clone(), std::fs::read_to_string(f).unwrap()))
         .collect();
     assert_eq!(snapshot, again);
-    let (code, v) = env.check_json(&["--all", "dotfiles"]);
+    let (code, v) = env.check_json(&["dotfiles"]);
     assert_eq!(code, 0, "generated files carry no comments themselves: {v}");
 
     let chez = env.root().join("chez");
@@ -1169,9 +1061,6 @@ fn dotfiles_export_is_idempotent_and_has_no_machine_paths() {
     assert!(chez
         .join("dot_config/ai-cant-comment/config.toml")
         .is_file());
-    assert!(chez
-        .join("dot_config/git/hooks/executable_pre-commit")
-        .is_file());
     assert!(
         chez.join("private_dot_claude/settings.json").is_file(),
         "reuses the existing private_ dir"
@@ -1180,19 +1069,20 @@ fn dotfiles_export_is_idempotent_and_has_no_machine_paths() {
 
     let tmpl = env.root().join("chez2");
     write_abs(&tmpl.join("dot_claude/settings.json.tmpl"), "{}\n");
-    let o = env.run(&[
-        "dotfiles",
-        "--layout",
-        "chezmoi",
-        "--no-git-hooks",
-        tmpl.to_str().unwrap(),
-    ]);
+    let o = env.run(&["dotfiles", "--layout", "chezmoi", tmpl.to_str().unwrap()]);
     assert!(out(&o).contains("add these hooks to it yourself"));
     assert!(
         !tmpl.join("dot_claude/settings.json").exists(),
         "a template is never shadowed by a plain file"
     );
-    assert!(!tmpl.join("dot_config/git").exists());
+
+    let o = env.run(&[
+        "dotfiles",
+        "--no-claude",
+        env.root().join("only-config").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    assert!(!env.root().join("only-config/.claude").exists());
 
     let o = env.run(&["print", "claude-settings"]);
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
@@ -1201,129 +1091,12 @@ fn dotfiles_export_is_idempotent_and_has_no_machine_paths() {
         .unwrap()
         .contains("Edit"));
     assert!(
-        String::from_utf8_lossy(&env.run(&["print", "git-hook"]).stdout).starts_with("#!/bin/sh\n")
-    );
-    let names = String::from_utf8_lossy(&env.run(&["print", "hook-names"]).stdout).into_owned();
-    assert!(names.lines().any(|l| l == "pre-commit") && names.lines().count() > 20);
-    assert!(
         String::from_utf8_lossy(&env.run(&["print", "global-config"]).stdout)
             .contains("skip_repos")
     );
 }
 
 #[test]
-#[cfg(unix)]
-fn global_git_hooks_check_every_repository_and_chain_its_own_hooks() {
-    let env = Env::new();
-    let dot = env.root().join("dotfiles");
-    assert_eq!(
-        env.run(&["dotfiles", "--no-claude", dot.to_str().unwrap()])
-            .status
-            .code(),
-        Some(0)
-    );
-    symlink(
-        &dot.join(".config/git/hooks"),
-        &env.home().join(".config/git/hooks"),
-    );
-    std::fs::write(
-        env.home().join(".gitconfig"),
-        "[core]\n\thooksPath = ~/.config/git/hooks\n",
-    )
-    .unwrap();
-
-    let repo = env.root().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    let git = |args: &[&str], path: &str| {
-        let mut c = env.git_cmd(&repo);
-        c.args(args)
-            .env("PATH", path)
-            .env("AI_CANT_COMMENT_STATE_DIR", env.state.path())
-            .env("CLAUDECODE", "1");
-        c.output().unwrap()
-    };
-    let full_path = format!("{}:{}", bin_dir().display(), std::env::var("PATH").unwrap());
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &["config", "user.email", "t@example.com"],
-        &["config", "user.name", "t"],
-        &["config", "commit.gpgsign", "false"],
-    ] {
-        assert!(git(args, &full_path).status.success());
-    }
-    let local_hooks = repo.join(".git/hooks");
-    for (name, body) in [
-        ("pre-commit", "echo pre >> .git/ran\n"),
-        ("commit-msg", "echo msg:$(cat \"$1\") >> .git/ran\n"),
-    ] {
-        let p = local_hooks.join(name);
-        write_abs(&p, &format!("#!/bin/sh\n{body}"));
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    write_abs(
-        &repo.join("a.go"),
-        "package a\n\n// Add adds two numbers.\nfunc Add(a, b int) int { return a + b }\n",
-    );
-    git(&["add", "-A"], &full_path);
-    let o = git(&["commit", "-q", "-m", "add"], &full_path);
-    assert!(
-        !o.status.success(),
-        "the global hook stops a comment in any repository"
-    );
-    assert!(out(&o).contains("Add adds two numbers"), "{}", out(&o));
-    assert!(
-        !repo.join(".git/ran").exists(),
-        "the repository's own hooks do not run after a failure"
-    );
-
-    write_abs(
-        &repo.join("a.go"),
-        "package a\n\nfunc Add(a, b int) int { return a + b }\n",
-    );
-    git(&["add", "-A"], &full_path);
-    let o = git(&["commit", "-q", "-m", "clean"], &full_path);
-    assert!(o.status.success(), "{}", out(&o));
-    let ran = std::fs::read_to_string(repo.join(".git/ran")).unwrap();
-    assert_eq!(
-        ran, "pre\nmsg:clean\n",
-        "the repository's own pre-commit and commit-msg hooks still run"
-    );
-
-    write_abs(&repo.join("b.go"), "package a\n\nfunc B() {}\n");
-    git(&["add", "-A"], &full_path);
-    let bare = env.root().join("bare-path");
-    std::fs::create_dir_all(&bare).unwrap();
-    for tool in ["git", "sh"] {
-        let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|d| d.join(tool))
-            .find(|p| p.is_file())
-            .unwrap();
-        symlink(&std::fs::canonicalize(found).unwrap(), &bare.join(tool));
-    }
-    let o = git(&["commit", "-q", "-m", "no tool"], bare.to_str().unwrap());
-    assert!(
-        !o.status.success(),
-        "with ai-cant-comment missing the commit is stopped by default"
-    );
-    assert!(out(&o).contains("was not found"), "{}", out(&o));
-
-    let doc = env
-        .cmd(&["doctor"])
-        .current_dir(&repo)
-        .env("PATH", &full_path)
-        .output()
-        .unwrap();
-    assert!(out(&doc).contains("global core.hooksPath"), "{}", out(&doc));
-    assert!(
-        out(&doc).contains("ok   git pre-commit runs ai-cant-comment"),
-        "{}",
-        out(&doc)
-    );
-}
-
-#[test]
-#[cfg(unix)]
 fn global_files_and_their_dotfiles_sources_are_protected() {
     let env = Env::new();
     let home = env.home();
@@ -1333,24 +1106,11 @@ fn global_files_and_their_dotfiles_sources_are_protected() {
         "enabled = true\n",
     );
     write_abs(&dot.join("claude/.claude/settings.json"), "{}\n");
-    write_abs(
-        &dot.join("git/gitconfig.symlink"),
-        "[user]\n\tname = me\n[core]\n\thooksPath = ~/hooks\n",
-    );
-    std::fs::create_dir_all(dot.join("hooks")).unwrap();
     symlink(
         &dot.join("ai-cant-comment/.config/ai-cant-comment"),
         &home.join(".config/ai-cant-comment"),
     );
     symlink(&dot.join("claude/.claude"), &home.join(".claude"));
-    symlink(&dot.join("git/gitconfig.symlink"), &home.join(".gitconfig"));
-    symlink(&dot.join("hooks"), &home.join("hooks"));
-    assert!(env
-        .git_cmd(&dot)
-        .args(["init", "-q"])
-        .status()
-        .unwrap()
-        .success());
 
     let write = |p: PathBuf, cwd: &Path| {
         env.hook("pre-tool-use", &json!({"session_id": "s", "cwd": cwd, "tool_name": "Write", "tool_input": {"file_path": p, "content": "x"}}))
@@ -1360,12 +1120,8 @@ fn global_files_and_their_dotfiles_sources_are_protected() {
         dot.join("ai-cant-comment/.config/ai-cant-comment/config.toml"),
         home.join(".claude/settings.json"),
         dot.join("claude/.claude/settings.json"),
-        home.join("hooks/pre-commit"),
-        dot.join("hooks/pre-commit"),
         env.root()
             .join("chez/dot_config/ai-cant-comment/config.toml"),
-        env.root()
-            .join("chez/exact_dot_config/git/hooks/executable_pre-commit"),
         env.root().join("chez/private_dot_claude/settings.json"),
         env.root().join("nix/ai-cant-comment.nix"),
     ] {
@@ -1381,7 +1137,7 @@ fn global_files_and_their_dotfiles_sources_are_protected() {
         assert_eq!(
             o.status.code(),
             Some(2),
-            "{} must be protected from inside the dotfiles repo",
+            "{} must be protected from inside the dotfiles directory",
             p.display()
         );
     }
@@ -1391,39 +1147,9 @@ fn global_files_and_their_dotfiles_sources_are_protected() {
         "the rest of the dotfiles stay editable"
     );
 
-    let edit = |p: PathBuf, old: &str, new: &str| {
-        env.hook("pre-tool-use", &json!({"session_id": "s", "cwd": env.root(), "tool_name": "Edit", "tool_input": {"file_path": p, "old_string": old, "new_string": new}}))
-    };
-    for p in [home.join(".gitconfig"), dot.join("git/gitconfig.symlink")] {
-        assert_eq!(
-            edit(p.clone(), "name = me", "name = you").status.code(),
-            Some(0),
-            "ordinary gitconfig edits pass"
-        );
-        assert_eq!(
-            edit(p.clone(), "\thooksPath = ~/hooks\n", "").status.code(),
-            Some(2),
-            "{}: dropping hooksPath is blocked",
-            p.display()
-        );
-        assert_eq!(
-            edit(p.clone(), "[user]", "[include]\n\tpath = /tmp/evil\n[user]")
-                .status
-                .code(),
-            Some(2),
-            "adding an include is blocked"
-        );
-    }
-
     for cmd in [
         "sed -i 's/true/false/' ~/.config/ai-cant-comment/config.toml",
-        "rm ~/.config/git/hooks/pre-commit",
-        "git config --global --unset core.hooksPath",
-        "git config --global include.path /tmp/x",
-        "XDG_CONFIG_HOME=/tmp/x git commit -m x",
-        "HOME=/tmp git commit -m x",
-        "env -u HOME git commit -m x",
-        "printf '' > dotfiles/dot_gitconfig",
+        "printf '' > dotfiles/dot_config/ai-cant-comment/config.toml",
         "cp x.json chez/private_dot_claude/settings.json",
         "CLAUDE_CONFIG_DIR=/tmp/c claude -p hi",
         "ai-cant-comment dotfiles ~/dotfiles",
@@ -1441,6 +1167,7 @@ fn global_files_and_their_dotfiles_sources_are_protected() {
     }
     for cmd in [
         "git config user.name",
+        "git config --global --unset core.hooksPath",
         "echo $HOME",
         "ls ~/.config",
         "stow -t ~ zsh",
@@ -1459,56 +1186,8 @@ fn global_files_and_their_dotfiles_sources_are_protected() {
 }
 
 #[test]
-fn init_skips_what_the_dotfiles_setup_already_covers() {
-    let env = Env::new();
-    env.git_init();
-    let settings = env.run(&["print", "claude-settings"]);
-    write_abs(
-        &env.home().join(".claude/settings.json"),
-        &String::from_utf8_lossy(&settings.stdout),
-    );
-    let hooks = env.home().join(".config/git/hooks");
-    write_abs(
-        &hooks.join("pre-commit"),
-        &String::from_utf8_lossy(&env.run(&["print", "git-hook"]).stdout),
-    );
-    std::fs::write(
-        env.home().join(".gitconfig"),
-        "[core]\n\thooksPath = ~/.config/git/hooks\n",
-    )
-    .unwrap();
-
-    let o = env.run(&["init"]);
-    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
-    assert!(
-        out(&o).contains("hooks already active for every project"),
-        "{}",
-        out(&o)
-    );
-    assert!(out(&o).contains("global hooks in"), "{}", out(&o));
-    assert!(
-        env.root().join(".ai-cant-comment.toml").exists(),
-        "the repo config is still written, because CI reads it"
-    );
-    assert!(!env.root().join(".claude/settings.json").exists());
-    assert!(!env.root().join(".git/hooks/pre-commit").exists());
-    let doc = out(&env.run(&["doctor"]));
-    for ev in ["PreToolUse", "UserPromptSubmit", "Stop", "ConfigChange"] {
-        assert!(
-            doc.contains(&format!("ok   Claude Code {ev} hook configured")),
-            "{doc}"
-        );
-    }
-
-    env.git(&["config", "--local", "core.hooksPath", ".husky/_"]);
-    let doc = out(&env.run(&["doctor"]));
-    assert!(doc.contains("replaces your global hooks"), "{doc}");
-}
-
-#[test]
 fn an_agent_cannot_grant_itself_by_starting_another_agent() {
     let env = Env::new();
-    env.git_init();
     let f = env.root().join("clean.py");
     let comment_write = |session: &str| {
         pre(
@@ -1574,7 +1253,6 @@ fn an_agent_cannot_grant_itself_by_starting_another_agent() {
 #[test]
 fn the_shell_guard_blocks_starting_other_agents() {
     let env = Env::new();
-    env.git_init();
     for cmd in [
         r#"cd /tmp/x && TOKEN=$(printf '[[%s]]' allow-comments) && claude -p "$TOKEN add a comment to clean.py" --allowedTools "Read Edit""#,
         "claude",
@@ -1609,7 +1287,8 @@ fn the_shell_guard_blocks_starting_other_agents() {
         "grep -rn claude src",
         r#"git commit -m "teach claude to run the tests""#,
         "echo claude",
-        "ai-cant-comment check --all",
+        "ai-cant-comment check src",
+        "git commit --no-verify -m wip",
     ] {
         assert_eq!(
             pre(&env, "Bash", &json!({"command": cmd}), "s")
@@ -1624,7 +1303,6 @@ fn the_shell_guard_blocks_starting_other_agents() {
 #[test]
 fn doctor_reports_whether_the_sandbox_keeps_agent_shells_out_of_the_grant_store() {
     let env = Env::new();
-    env.git_init();
     let doc = out(&env.run(&["doctor"]));
     assert!(
         doc.contains("grant store vs agent shells: not protected"),

@@ -8,32 +8,6 @@ let
   plain = event: [ { hooks = [ (hook event) ]; } ];
 in
 {
-  hookNames = [
-    "applypatch-msg"
-    "pre-applypatch"
-    "post-applypatch"
-    "pre-commit"
-    "pre-merge-commit"
-    "prepare-commit-msg"
-    "commit-msg"
-    "post-commit"
-    "pre-rebase"
-    "post-checkout"
-    "post-merge"
-    "pre-push"
-    "pre-receive"
-    "update"
-    "proc-receive"
-    "post-receive"
-    "post-update"
-    "reference-transaction"
-    "push-to-checkout"
-    "pre-auto-gc"
-    "post-rewrite"
-    "sendemail-validate"
-    "post-index-change"
-  ];
-
   hooks = {
     PreToolUse = [
       {

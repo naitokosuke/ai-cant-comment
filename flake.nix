@@ -30,8 +30,6 @@
             pkgs.clippy
             pkgs.rustfmt
             pkgs.rust-analyzer
-            pkgs.python3
-            pkgs.git
             pkgs.nixfmt
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
@@ -86,31 +84,21 @@
             nixfmt --check ${./flake.nix} ${./nix}/*.nix
             touch $out
           '';
-          approve-pty =
-            pkgs.runCommand "ai-cant-comment-approve-pty"
+          devShell = self.devShells.${pkgs.stdenv.hostPlatform.system}.default;
+          nix-matches-cli =
+            pkgs.runCommand "ai-cant-comment-nix-matches-cli"
               {
                 nativeBuildInputs = [
-                  pkgs.git
-                  pkgs.python3
+                  package
+                  pkgs.jq
                 ];
               }
               ''
-                export HOME=$TMPDIR
-                python3 ${./scripts/approve_pty_test.py} ${lib.getExe package}
-                touch $out
-              '';
-          devShell = self.devShells.${pkgs.stdenv.hostPlatform.system}.default;
-          nix-matches-cli =
-            pkgs.runCommand "ai-cant-comment-nix-matches-cli" { nativeBuildInputs = [ package ]; }
-              ''
-                ai-cant-comment print hook-names > names
-                printf '%s\n' ${lib.escapeShellArgs generated.hookNames} > expected
-                diff -u names expected
-                ai-cant-comment print claude-settings --command ${lib.getExe package} > cli.json
-                cat > nix.json <<'JSON'
+                ai-cant-comment print claude-settings --command ${lib.getExe package} | jq -S . > cli.json
+                jq -S . > nix.json <<'JSON'
                 ${builtins.toJSON { inherit (generated) hooks; }}
                 JSON
-                ${lib.getExe pkgs.python3} -c 'import json,sys; a=json.load(open("cli.json")); b=json.load(open("nix.json")); sys.exit(0 if a==b else "claude hooks differ")'
+                diff -u nix.json cli.json
                 touch $out
               '';
         }

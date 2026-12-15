@@ -11,13 +11,18 @@ let
   toml = pkgs.formats.toml { };
   exe = lib.getExe cfg.package;
   generated = import ./generated.nix { inherit lib exe; };
-  stub = pkgs.runCommand "ai-cant-comment-git-hook" { } ''
-    ${exe} print git-hook --command ${exe} > $out
-    chmod +x $out
-  '';
   hasClaudeCode = options ? programs && options.programs ? claude-code;
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [
+      "programs"
+      "ai-cant-comment"
+      "gitHooks"
+      "enable"
+    ] "ai-cant-comment no longer installs git hooks; it only runs as Claude Code hooks.")
+  ];
+
   options.programs.ai-cant-comment = {
     enable = lib.mkEnableOption "ai-cant-comment, which rejects code comments that AI agents add unless you allow them";
 
@@ -38,19 +43,9 @@ in
         }
       '';
       description = ''
-        Global configuration written to {file}`$XDG_CONFIG_HOME/ai-cant-comment/config.toml`.
-        A repository's own `.ai-cant-comment.toml` is layered on top of it.
+        Configuration written to {file}`$XDG_CONFIG_HOME/ai-cant-comment/config.toml`,
+        the only configuration file ai-cant-comment reads.
         Run `ai-cant-comment print global-config` to see every key.
-      '';
-    };
-
-    gitHooks.enable = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = ''
-        Check every commit in every repository with a global git `pre-commit` hook
-        (through `programs.git.hooks`, which sets `core.hooksPath`).
-        The other hooks forward to each repository's own `.git/hooks`, so those keep working.
       '';
     };
 
@@ -81,12 +76,6 @@ in
           }
         ];
       }
-
-      (lib.mkIf cfg.gitHooks.enable {
-        programs.git.hooks = lib.genAttrs generated.hookNames (
-          name: if name == "pre-commit" then stub else lib.mkDefault stub
-        );
-      })
 
       (lib.optionalAttrs hasClaudeCode {
         programs.claude-code.settings = lib.mkIf cfg.claudeCode.enable {

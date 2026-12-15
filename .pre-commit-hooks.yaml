@@ -1,8 +1,0 @@
-- id: ai-cant-comment
-  name: ai-cant-comment (block comments nobody approved)
-  description: Fails the commit when staged changes add code comments that are not approved
-  entry: ai-cant-comment check --staged
-  language: rust
-  pass_filenames: false
-  always_run: true
-  stages: [pre-commit]
