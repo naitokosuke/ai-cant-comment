@@ -132,16 +132,26 @@ fn parse_kinfo(b: &[u8]) -> Option<(u32, String)> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_procargs(b: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+fn parse_procargs(b: &[u8]) -> Option<(Vec<String>, Option<Vec<String>>)> {
     let count = usize::try_from(i32::from_ne_bytes(b.get(..4)?.try_into().ok()?)).ok()?;
     let rest = b.get(4..)?;
     let exec_end = rest.iter().position(|c| *c == 0)?;
     let after = rest.get(exec_end..)?;
-    let start = after.iter().position(|c| *c != 0).unwrap_or(after.len());
-    let mut fields = after.get(start..)?.split(|c| *c == 0);
+    let mut at = after.iter().position(|c| *c != 0).unwrap_or(after.len());
     let text = |s: &[u8]| String::from_utf8_lossy(s).into_owned();
-    let args = fields.by_ref().take(count).map(text).collect();
-    let env = fields.take_while(|s| !s.is_empty()).map(text).collect();
+    let mut args = Vec::new();
+    while args.len() < count && at < after.len() {
+        let field = after.get(at..)?;
+        let len = field.iter().position(|c| *c == 0).unwrap_or(field.len());
+        args.push(text(field.get(..len)?));
+        at += len + 1;
+    }
+    let env = after.get(at..).filter(|e| !e.is_empty()).map(|e| {
+        e.split(|c| *c == 0)
+            .take_while(|s| !s.is_empty())
+            .map(text)
+            .collect()
+    });
     Some((args, env))
 }
 
@@ -174,22 +184,21 @@ pub fn read(pid: u32) -> Option<Proc> {
     }
 }
 
-fn launch_env(pid: u32) -> Vec<String> {
+fn launch_env(pid: u32) -> Option<Vec<String>> {
     if has_proc() {
         return std::fs::read(format!("/proc/{pid}/environ"))
-            .map(|b| split_nul(&b))
-            .unwrap_or_default();
+            .ok()
+            .map(|b| split_nul(&b));
     }
     #[cfg(target_os = "macos")]
     {
         crate::sysctl::procargs(pid)
             .and_then(|b| parse_procargs(&b))
-            .map(|(_, env)| env)
-            .unwrap_or_default()
+            .and_then(|(_, env)| env)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Vec::new()
+        None
     }
 }
 
@@ -218,7 +227,7 @@ pub fn launched_by_agent() -> Option<String> {
 fn check(
     parent: u32,
     read: impl Fn(u32) -> Option<Proc>,
-    launch_env: impl Fn(u32) -> Vec<String>,
+    launch_env: impl Fn(u32) -> Option<Vec<String>>,
 ) -> Option<String> {
     let unreadable = |pid: u32| {
         Some(format!(
@@ -241,7 +250,12 @@ fn check(
         }
         break p;
     };
-    if let Some(m) = launch_marker(&launch_env(pid)) {
+    let Some(env) = launch_env(pid) else {
+        return Some(format!(
+            "ai-cant-comment could not read the environment of process {pid}, so it cannot tell whether an AI agent started this Claude Code session"
+        ));
+    };
+    if let Some(m) = launch_marker(&env) {
         return Some(format!(
             "this Claude Code session was started from a command that an AI agent ran ({m} was set when it started)"
         ));
@@ -340,8 +354,8 @@ mod tests {
         }
     }
 
-    fn no_env(_: u32) -> Vec<String> {
-        Vec::new()
+    fn no_env() -> impl Fn(u32) -> Option<Vec<String>> {
+        |_| Some(Vec::new())
     }
 
     #[test]
@@ -357,7 +371,7 @@ mod tests {
             ),
             (10, 1, "zsh", &["-zsh"]),
         ];
-        let why = check(40, tree(procs), no_env).unwrap_or_default();
+        let why = check(40, tree(procs), no_env()).unwrap_or_default();
         assert!(why.contains("process 20"), "{why}");
         let alone = &procs[..2];
         let host_only: Vec<_> = alone
@@ -365,16 +379,33 @@ mod tests {
             .copied()
             .chain(std::iter::once((20, 1, "zsh", &["-zsh"][..])))
             .collect();
-        assert_eq!(check(40, tree(&host_only), no_env), None);
+        assert_eq!(check(40, tree(&host_only), no_env()), None);
     }
 
     #[test]
     fn a_grant_is_refused_when_the_parent_cannot_be_read() {
-        let why = check(40, |_| None, no_env).unwrap_or_default();
+        let why = check(40, |_| None, no_env()).unwrap_or_default();
         assert!(why.contains("could not read process 40"), "{why}");
         let procs: &[Row] = &[(40, 30, "sh", &["sh"])];
-        let why = check(40, tree(procs), no_env).unwrap_or_default();
+        let why = check(40, tree(procs), no_env()).unwrap_or_default();
         assert!(why.contains("could not read process 30"), "{why}");
+    }
+
+    #[test]
+    fn a_grant_is_refused_when_the_launch_environment_cannot_be_read() {
+        let procs: &[Row] = &[
+            (40, 30, "sh", &["sh", "-c", "ai-cant-comment hook claude"]),
+            (30, 1, "claude", &["claude"]),
+        ];
+        let why = check(40, tree(procs), |_| None).unwrap_or_default();
+        assert!(
+            why.contains("could not read the environment of process 30"),
+            "{why}"
+        );
+        let marked = |_| Some(vec!["CLAUDE_CODE_CHILD_SESSION=1".to_owned()]);
+        let why = check(40, tree(procs), marked).unwrap_or_default();
+        assert!(why.contains("CLAUDE_CODE_CHILD_SESSION"), "{why}");
+        assert_eq!(check(40, tree(procs), no_env()), None);
     }
 
     fn kinfo(ppid: i32, comm: &[u8]) -> Vec<u8> {
@@ -405,8 +436,24 @@ mod tests {
         b.extend_from_slice(b"/bin/sh\0\0\0\0/bin/sh\0/tmp/x/claude\0\0HOME=/h\0CLAUDE_CODE_CHILD_SESSION=1\0\0junk\0");
         let (args, env) = parse_procargs(&b).unwrap_or_default();
         assert_eq!(args, ["/bin/sh", "/tmp/x/claude", ""]);
-        assert_eq!(env, ["HOME=/h", "CLAUDE_CODE_CHILD_SESSION=1"]);
+        assert_eq!(
+            env.unwrap_or_default(),
+            ["HOME=/h", "CLAUDE_CODE_CHILD_SESSION=1"]
+        );
         assert_eq!(parse_procargs(&[1, 0]), None);
+    }
+
+    #[test]
+    fn procargs_without_an_environment_is_not_an_empty_environment() {
+        let mut omitted = 2_i32.to_ne_bytes().to_vec();
+        omitted.extend_from_slice(b"/bin/sh\0\0\0/bin/sh\0/tmp/x/claude\0");
+        let (args, env) = parse_procargs(&omitted).unwrap_or_default();
+        assert_eq!(args, ["/bin/sh", "/tmp/x/claude"]);
+        assert_eq!(env, None);
+        let mut empty = omitted.clone();
+        empty.extend_from_slice(b"\0executable_path=/bin/sh\0\0");
+        let (_, env) = parse_procargs(&empty).unwrap_or_default();
+        assert_eq!(env, Some(Vec::new()));
     }
 
     #[test]
@@ -419,6 +466,7 @@ mod tests {
         assert!(me.is_some_and(|p| !p.args.is_empty()));
         assert!(read(parent_id()).is_some());
         assert!(launch_env(std::process::id())
+            .unwrap_or_default()
             .iter()
             .any(|e| e.starts_with("PATH=")));
     }

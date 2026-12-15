@@ -138,7 +138,11 @@ impl Env {
 
     fn fake_agent(&self, dir: &str) -> String {
         let p = self.home().join("fake-agents").join(dir).join("claude");
-        write_abs(&p, "#!/bin/sh\n\"$@\"\nexit $?\n");
+        let sh = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("sh"))
+            .find(|p| p.is_file())
+            .unwrap();
+        write_abs(&p, &format!("#!{}\n\"$@\"\nexit $?\n", sh.display()));
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.to_string_lossy().into_owned()
     }
