@@ -16,6 +16,8 @@ mod report;
 mod scan;
 mod setup;
 mod state;
+#[cfg(target_os = "macos")]
+mod sysctl;
 
 use anyhow::{bail, Result};
 use cli::{ClaudeEvent, Cli, Cmd, Format, Target};

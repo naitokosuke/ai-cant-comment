@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 pub const AGENT_PROGRAMS: &[&str] = &[
     "claude",
@@ -109,31 +108,50 @@ fn split_nul(b: &[u8]) -> Vec<String> {
         .collect()
 }
 
-const PS: &str = "/bin/ps";
+#[cfg(any(target_os = "macos", test))]
+const KINFO_SIZE: usize = 648;
+#[cfg(any(target_os = "macos", test))]
+const KINFO_COMM: usize = 243;
+#[cfg(any(target_os = "macos", test))]
+const KINFO_COMM_LEN: usize = 17;
+#[cfg(any(target_os = "macos", test))]
+const KINFO_PPID: usize = 560;
 
-fn ps(args: &[&str]) -> Option<String> {
-    let out = Command::new(PS)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+#[cfg(any(target_os = "macos", test))]
+fn parse_kinfo(b: &[u8]) -> Option<(u32, String)> {
+    if b.len() != KINFO_SIZE {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let ppid = i32::from_ne_bytes(b.get(KINFO_PPID..KINFO_PPID + 4)?.try_into().ok()?);
+    let comm = b.get(KINFO_COMM..KINFO_COMM + KINFO_COMM_LEN)?;
+    let end = comm.iter().position(|c| *c == 0).unwrap_or(comm.len());
+    Some((
+        u32::try_from(ppid).ok()?,
+        String::from_utf8_lossy(comm.get(..end)?).into_owned(),
+    ))
 }
 
-fn read_ps(pid: u32) -> Option<Proc> {
-    let id = pid.to_string();
-    let head = ps(&["-o", "ppid=", "-o", "comm=", "-p", &id])?;
-    let (parent, comm) = head.trim().split_once(char::is_whitespace)?;
-    let args = ps(&["-ww", "-o", "args=", "-p", &id])
-        .map(|a| a.split_whitespace().map(String::from).collect())
-        .unwrap_or_default();
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs(b: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+    let count = usize::try_from(i32::from_ne_bytes(b.get(..4)?.try_into().ok()?)).ok()?;
+    let rest = b.get(4..)?;
+    let exec_end = rest.iter().position(|c| *c == 0)?;
+    let after = rest.get(exec_end..)?;
+    let start = after.iter().position(|c| *c != 0).unwrap_or(after.len());
+    let mut fields = after.get(start..)?.split(|c| *c == 0);
+    let text = |s: &[u8]| String::from_utf8_lossy(s).into_owned();
+    let args = fields.by_ref().take(count).map(text).collect();
+    let env = fields.take_while(|s| !s.is_empty()).map(text).collect();
+    Some((args, env))
+}
+
+#[cfg(target_os = "macos")]
+fn read_sysctl(pid: u32) -> Option<Proc> {
+    let (parent, comm) = parse_kinfo(&crate::sysctl::kinfo(pid, KINFO_SIZE)?)?;
+    let (args, _) = parse_procargs(&crate::sysctl::procargs(pid)?)?;
     Some(Proc {
-        ppid: parent.trim().parse().ok()?,
-        comm: comm.trim().to_owned(),
+        ppid: parent,
+        comm,
         args,
     })
 }
@@ -144,9 +162,15 @@ fn has_proc() -> bool {
 
 pub fn read(pid: u32) -> Option<Proc> {
     if has_proc() {
-        read_proc(pid)
-    } else {
-        read_ps(pid)
+        return read_proc(pid);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        read_sysctl(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -156,9 +180,17 @@ fn launch_env(pid: u32) -> Vec<String> {
             .map(|b| split_nul(&b))
             .unwrap_or_default();
     }
-    ps(&["-E", "-ww", "-o", "command=", "-p", &pid.to_string()])
-        .map(|a| a.split_whitespace().map(String::from).collect())
-        .unwrap_or_default()
+    #[cfg(target_os = "macos")]
+    {
+        crate::sysctl::procargs(pid)
+            .and_then(|b| parse_procargs(&b))
+            .map(|(_, env)| env)
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
 }
 
 fn launch_marker(env: &[String]) -> Option<&'static str> {
@@ -345,15 +377,49 @@ mod tests {
         assert!(why.contains("could not read process 30"), "{why}");
     }
 
+    fn kinfo(ppid: i32, comm: &[u8]) -> Vec<u8> {
+        let mut b = vec![0xaa; KINFO_SIZE];
+        b[KINFO_PPID..KINFO_PPID + 4].copy_from_slice(&ppid.to_ne_bytes());
+        b[KINFO_COMM..KINFO_COMM + KINFO_COMM_LEN].fill(0);
+        b[KINFO_COMM..KINFO_COMM + comm.len()].copy_from_slice(comm);
+        b
+    }
+
     #[test]
-    fn proc_and_ps_agree_on_this_process() {
-        if !has_proc() || ps(&["-o", "pid=", "-p", "1"]).is_none() {
+    fn kinfo_proc_gives_the_parent_and_the_command_name() {
+        assert_eq!(
+            parse_kinfo(&kinfo(4321, b"claude")),
+            Some((4321, "claude".to_owned()))
+        );
+        assert_eq!(
+            parse_kinfo(&kinfo(7, b"0123456789abcdefg")),
+            Some((7, "0123456789abcdefg".to_owned()))
+        );
+        assert_eq!(parse_kinfo(&kinfo(-1, b"sh")), None);
+        assert_eq!(parse_kinfo(&[0; 16]), None);
+    }
+
+    #[test]
+    fn procargs_gives_the_arguments_and_the_environment() {
+        let mut b = 3_i32.to_ne_bytes().to_vec();
+        b.extend_from_slice(b"/bin/sh\0\0\0\0/bin/sh\0/tmp/x/claude\0\0HOME=/h\0CLAUDE_CODE_CHILD_SESSION=1\0\0junk\0");
+        let (args, env) = parse_procargs(&b).unwrap_or_default();
+        assert_eq!(args, ["/bin/sh", "/tmp/x/claude", ""]);
+        assert_eq!(env, ["HOME=/h", "CLAUDE_CODE_CHILD_SESSION=1"]);
+        assert_eq!(parse_procargs(&[1, 0]), None);
+    }
+
+    #[test]
+    fn this_process_and_its_parent_can_be_read() {
+        if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
             return;
         }
-        let me = std::process::id();
-        let a = read_proc(me).unwrap();
-        let b = read_ps(me).unwrap();
-        assert_eq!(a.ppid, b.ppid);
-        assert_eq!(a.args, b.args);
+        let me = read(std::process::id());
+        assert_eq!(me.as_ref().map(|p| p.ppid), Some(parent_id()));
+        assert!(me.is_some_and(|p| !p.args.is_empty()));
+        assert!(read(parent_id()).is_some());
+        assert!(launch_env(std::process::id())
+            .iter()
+            .any(|e| e.starts_with("PATH=")));
     }
 }

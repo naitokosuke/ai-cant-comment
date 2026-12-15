@@ -18,6 +18,9 @@ serde_json = "1"
 sha2 = "0.10"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 
@@ -29,7 +32,7 @@ panic = "abort"
 strip = true
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 non_ascii_idents = "forbid"
 rust_2018_idioms = { level = "deny", priority = -1 }
 unused_qualifications = "deny"
