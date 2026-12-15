@@ -30,7 +30,7 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn safe_id(id: &str) -> String {
+pub fn safe_id(id: &str) -> String {
     id.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -54,7 +54,7 @@ impl Grant {
         if self.globs.is_empty() {
             return true;
         }
-        let key = crate::ledger::path_key(rel);
+        let key = crate::analyze::path_key(rel);
         self.globs.iter().any(|g| {
             let g = g.trim().trim_start_matches("./");
             if g.is_empty() {
@@ -149,22 +149,4 @@ pub fn load_grant(session_id: &str, ttl_minutes: u64) -> Option<Grant> {
         return None;
     }
     Some(g)
-}
-
-fn baseline_path(session_id: &str) -> PathBuf {
-    state_dir()
-        .join("baselines")
-        .join(format!("{}.json", safe_id(session_id)))
-}
-
-pub fn save_baseline(session_id: &str, fps: &[String]) -> Result<()> {
-    let p = baseline_path(session_id);
-    ensure_parent(&p)?;
-    std::fs::write(p, serde_json::to_vec(fps)?)?;
-    Ok(())
-}
-
-pub fn load_baseline(session_id: &str) -> Option<Vec<String>> {
-    let data = std::fs::read(baseline_path(session_id)).ok()?;
-    serde_json::from_slice(&data).ok()
 }

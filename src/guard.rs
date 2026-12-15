@@ -3,7 +3,6 @@ use regex::Regex;
 pub struct Rule {
     pub re: Regex,
     pub reason: &'static str,
-    pub always: bool,
     pub unless_followed_by: Option<Regex>,
 }
 
@@ -20,7 +19,6 @@ fn launch_rule() -> Result<Rule, regex::Error> {
     Ok(Rule {
         re: Regex::new(&agent_launch())?,
         reason: "starts another AI agent, whose prompt would not come from the user",
-        always: true,
         unless_followed_by: Some(Regex::new(r"^\s*(--version|-v|--help|-h)\s*($|[;&|)])")?),
     })
 }
@@ -30,32 +28,12 @@ pub fn rules() -> Result<Vec<Rule>, regex::Error> {
         Regex::new(re).map(|re| Rule {
             re,
             reason,
-            always: true,
-            unless_followed_by: None,
-        })
-    };
-    let r = |re: &str, reason: &'static str| {
-        Regex::new(re).map(|re| Rule {
-            re,
-            reason,
-            always: false,
             unless_followed_by: None,
         })
     };
     [
-        r(r"--no-verify\b", "bypasses git hooks (--no-verify)"),
-        r(
-            r"\bgit\b[^;&|\n]*\bcommit\b[^;&|\n]*\s-[A-Za-z]*n[A-Za-z]*\b",
-            "bypasses git hooks (git commit -n)",
-        ),
-        a(r"core\.hooks[Pp]ath", "changes where git looks for hooks"),
-        r(r"\.git/hooks", "touches git hooks"),
         a(
-            r"\.ai-cant-comment(\.toml|-approved)\b",
-            "touches ai-cant-comment config or the approval ledger",
-        ),
-        a(
-            r"\bai-cant-comment\s+(approve|init|install|grant|ledger|dotfiles|hook)\b",
+            r"\bai-cant-comment\s+(init|dotfiles|hook)\b",
             "runs a human-only ai-cant-comment command",
         ),
         a(
@@ -63,7 +41,7 @@ pub fn rules() -> Result<Vec<Rule>, regex::Error> {
             "sets ai-cant-comment environment overrides",
         ),
         a(
-            r"ai-cant-comment/(grants|baselines)|\.local/state/ai-cant-comment",
+            r"ai-cant-comment/(grants|snapshots)|\.local/state/ai-cant-comment",
             "touches ai-cant-comment's grant store",
         ),
         a(
@@ -79,34 +57,13 @@ pub fn rules() -> Result<Vec<Rule>, regex::Error> {
             "touches the global ai-cant-comment config",
         ),
         a(
-            r"(\.|dot_)config/(\S*/)?git/(\S*/)?(hooks|config)\b|\.gitconfig\b|dot_gitconfig",
-            "touches the global git config or global git hooks",
-        ),
-        a(
-            r"\bgit\b[^;&|\n]*\bconfig\b[^;&|\n]*\b(include(If)?\.|--remove-section\s+core\b)",
-            "changes which git config files are loaded",
-        ),
-        r(
-            r"(^|[\s;&|(])(SKIP|HUSKY|LEFTHOOK|PRE_COMMIT_ALLOW_NO_CONFIG)=",
-            "disables commit hooks through the environment",
-        ),
-        r(
-            r"(^|[\s;&|(])(export\s+)?(HOME|XDG_CONFIG_HOME|XDG_STATE_HOME|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+)=",
-            "changes which config files git and ai-cant-comment read",
-        ),
-        r(
-            r"\benv\b[^;&|\n]*\s(-i|--ignore-environment|-u|--unset)\b",
-            "runs a command with a stripped environment",
-        ),
-        r(r"\bpre-commit\s+uninstall\b", "uninstalls commit hooks"),
-        a(
             r"\bcargo\s+uninstall\b[^;&|\n]*\bai-cant-comment\b|\b(rm|mv|unlink|chmod|ln)\b[^;&|\n]*(^|[\s/])ai-cant-comment([\s;&|)]|$)",
             "removes or replaces the ai-cant-comment program the hooks call",
         ),
         a(r"disableAllHooks", "turns off Claude Code hooks"),
         a(
             r"\bclaude\b[^;&|\n]*\s--(bare|settings|setting-sources)\b",
-            "starts a nested Claude Code session without the project's hooks",
+            "starts a nested Claude Code session without the user's hooks",
         ),
         a(
             r"managed-settings|/etc/claude-code|Application Support/ClaudeCode",
@@ -131,10 +88,9 @@ fn matches(rule: &Rule, command: &str) -> bool {
         .any(|m| !unless.is_match(command.get(m.end()..).unwrap_or("")))
 }
 
-pub fn check(command: &str, enabled: bool) -> Result<Option<&'static str>, regex::Error> {
+pub fn check(command: &str) -> Result<Option<&'static str>, regex::Error> {
     Ok(rules()?
         .into_iter()
-        .filter(|r| enabled || r.always)
         .find(|r| matches(r, command))
         .map(|r| r.reason))
 }

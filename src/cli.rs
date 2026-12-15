@@ -1,4 +1,4 @@
-use crate::setup::{DotfilesArgs, IfMissing, InitArgs, Layout, PrintWhat};
+use crate::setup::{DotfilesArgs, InitArgs, Layout, PrintWhat};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -8,17 +8,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ABOUT: &str =
     "Forbid code comments that AI agents add on their own; allow them only when a human says so.";
 
-pub struct Target {
-    pub staged: bool,
-    pub worktree: bool,
-    pub base: Option<String>,
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum Format {
     Text,
     Json,
-    Github,
 }
 
 #[derive(Clone, Copy)]
@@ -32,18 +25,9 @@ pub enum ClaudeEvent {
 
 pub enum Cmd {
     Check {
-        target: Target,
-        all: bool,
         paths: Vec<PathBuf>,
         format: Format,
         verbose: bool,
-        interactive: bool,
-    },
-    Fix {
-        dry_run: bool,
-    },
-    Approve {
-        target: Target,
     },
     Hook {
         event: ClaudeEvent,
@@ -53,7 +37,6 @@ pub enum Cmd {
     Print {
         what: PrintWhat,
         command: String,
-        if_missing: IfMissing,
     },
     Doctor,
     Langs,
@@ -103,52 +86,20 @@ const fn val(long: &'static str, value: &'static str, help: &'static str) -> Opt
     }
 }
 
-const TARGET: [Opt; 3] = [
-    flag("staged", "Check staged changes against HEAD (pre-commit)"),
-    flag(
-        "worktree",
-        "Check working tree (incl. untracked) against HEAD [default]",
-    ),
-    val(
-        "base",
-        "REF",
-        "Check commits since merge-base with REF (CI), e.g. origin/main",
-    ),
-];
-
 const SUBS: &[Sub] = &[
     Sub {
         name: "check",
-        about: "Report comments added by the current changes (exit 1 if any are not allowed)",
+        about: "Report every comment in these files or directories (exit 1 if any are not allowed)",
         opts: &[
-            TARGET[0],
-            TARGET[1],
-            TARGET[2],
-            flag("all", "Ignore git; report every comment in these files/dirs"),
-            val("format", "text|json|github", "Output format [default: text]"),
-            Opt { long: "verbose", short: Some('v'), value: None, help: "Also list comments that were allowed and why" },
-            flag("interactive", "If a human is at the terminal, offer to approve the comments instead of failing (for git hooks)"),
+            val("format", "text|json", "Output format [default: text]"),
+            Opt { long: "verbose", short: Some('v'), value: None, help: "Also list comments that are allowed and why" },
         ],
-        args: &[("PATH", "Files or directories to check")],
+        args: &[("PATH", "Files or directories to check [default: the current directory]")],
         many: true,
     },
     Sub {
-        name: "fix",
-        about: "Delete the comments that the current changes added (working tree only)",
-        opts: &[flag("dry-run", "Show what would be removed without changing files")],
-        args: &[],
-        many: false,
-    },
-    Sub {
-        name: "approve",
-        about: "Human-only: approve the new comments in the ledger after typing a confirmation code",
-        opts: &TARGET,
-        args: &[],
-        many: false,
-    },
-    Sub {
         name: "hook",
-        about: "Entry points for agent hooks (reads hook JSON on stdin)",
+        about: "Entry points for Claude Code hooks (reads hook JSON on stdin)",
         opts: &[],
         args: &[
             ("AGENT", "claude"),
@@ -158,14 +109,9 @@ const SUBS: &[Sub] = &[
     },
     Sub {
         name: "init",
-        about: "Set up config, Claude Code hooks, git pre-commit hook and/or a GitHub workflow",
+        about: "Write the global config (if missing) and add the hooks to your Claude Code user settings",
         opts: &[
-            flag("config", "Write the repository config file"),
-            flag("claude", "Add hooks to .claude/settings.json"),
-            flag("git-hook", "Install .git/hooks/pre-commit"),
-            flag("github", "Write a GitHub workflow"),
-            flag("user", "Use ~/.claude/settings.json instead of the project's"),
-            flag("managed", "Install the Claude Code hooks as managed settings for every session on this machine (run with sudo); the agent cannot remove them"),
+            flag("managed", "Install the hooks as Claude Code managed settings instead, for every session on this machine (run with sudo); the agent cannot remove them"),
             val("command", "CMD", "Command used in hooks, e.g. an absolute path [default: the program name]"),
         ],
         args: &[],
@@ -173,13 +119,10 @@ const SUBS: &[Sub] = &[
     },
     Sub {
         name: "dotfiles",
-        about: "Write global config, global git hooks and Claude Code user settings into a dotfiles directory (idempotent, no machine-specific paths)",
+        about: "Write the global config and the Claude Code user settings into a dotfiles directory (idempotent, no machine-specific paths)",
         opts: &[
             val("layout", "home|chezmoi", "home: files named as in $HOME (stow, yadm, bare repo); chezmoi: chezmoi source names [default: home]"),
-            val("hooks-dir", "DIR", "Global git hooks dir, relative to $HOME [default: .config/git/hooks]"),
-            val("if-missing", "block|warn", "What the git hook does when the program is not installed [default: block]"),
             flag("no-claude", "Skip the Claude Code settings file"),
-            flag("no-git-hooks", "Skip the global git hooks"),
             val("command", "CMD", "Command used in hooks; keep the default so the files work on every machine"),
         ],
         args: &[("DIR", "Directory that mirrors $HOME in your dotfiles repo")],
@@ -187,15 +130,14 @@ const SUBS: &[Sub] = &[
     },
     Sub {
         name: "print",
-        about: "Print a config file or hook to stdout (for home-manager, Nix or templates)",
+        about: "Print the Claude Code hook settings or the global config template to stdout (for home-manager, Nix or templates)",
         opts: &[
             val("command", "CMD", "Command used in hooks [default: the program name]"),
-            val("if-missing", "block|warn", "What the git hook does when the program is not installed [default: block]"),
         ],
-        args: &[("WHAT", "claude-settings|global-config|git-hook|hook-names")],
+        args: &[("WHAT", "claude-settings|global-config")],
         many: false,
     },
-    Sub { name: "doctor", about: "Check that every layer is wired up correctly", opts: &[], args: &[], many: false },
+    Sub { name: "doctor", about: "Check that the hooks and the global config are set up", opts: &[], args: &[], many: false },
     Sub { name: "langs", about: "List supported languages and file extensions", opts: &[], args: &[], many: false },
 ];
 
@@ -204,7 +146,7 @@ fn top_help() -> String {
     for sub in SUBS {
         _ = writeln!(s, "  {:<10} {}", sub.name, sub.about);
     }
-    s.push_str("\nOptions:\n      --root <DIR>  Project root (default: nearest dir with a config file or .git)\n  -h, --help        Print help\n  -V, --version     Print version\n");
+    s.push_str("\nOptions:\n      --root <DIR>  Directory that paths are shown relative to [default: the current directory]\n  -h, --help        Print help\n  -V, --version     Print version\n");
     s
 }
 
@@ -233,7 +175,7 @@ fn sub_help(sub: &Sub) -> String {
         let v = o.value.map(|v| format!(" <{v}>")).unwrap_or_default();
         _ = write!(s, "  {short}--{}{v}\n          {}\n", o.long, o.help);
     }
-    s.push_str("      --root <DIR>\n          Project root\n  -h, --help\n          Print help\n");
+    s.push_str("      --root <DIR>\n          Directory that paths are shown relative to\n  -h, --help\n          Print help\n");
     s
 }
 
@@ -398,51 +340,32 @@ fn parse_inner(args: Vec<String>) -> Result<Parsed, Parsed> {
 fn build_cmd(s: &Sub, opts: &HashMap<&'static str, String>, pos: &[String]) -> Result<Cmd, Parsed> {
     let name = s.name;
     let has = |k: &str| opts.contains_key(k);
-    let get = |k: &str| opts.get(k).cloned();
-    let target = || Target {
-        staged: has("staged"),
-        worktree: has("worktree"),
-        base: get("base"),
-    };
-    let command = get("command").unwrap_or_else(|| NAME.to_owned());
+    let command = opts
+        .get("command")
+        .cloned()
+        .unwrap_or_else(|| NAME.to_owned());
     Ok(match name {
         "check" => Cmd::Check {
-            target: target(),
-            all: has("all"),
             paths: pos.iter().map(PathBuf::from).collect(),
             format: format_opt(opts, name)?,
             verbose: has("verbose"),
-            interactive: has("interactive"),
         },
-        "fix" => Cmd::Fix {
-            dry_run: has("dry-run"),
-        },
-        "approve" => Cmd::Approve { target: target() },
         "hook" => Cmd::Hook {
             event: hook_event(pos, name)?,
         },
         "init" => Cmd::Init(InitArgs {
-            config: has("config"),
-            claude: has("claude"),
-            git_hook: has("git-hook"),
-            github: has("github"),
-            user: has("user"),
             managed: has("managed"),
             command,
         }),
         "dotfiles" => Cmd::Dotfiles(DotfilesArgs {
             dir: PathBuf::from(&pos[0]),
             layout: layout_opt(opts, name)?,
-            hooks_dir: get("hooks-dir").unwrap_or_else(|| ".config/git/hooks".into()),
-            if_missing: if_missing_opt(opts, name)?,
             no_claude: has("no-claude"),
-            no_git_hooks: has("no-git-hooks"),
             command,
         }),
         "print" => Cmd::Print {
             what: print_what(pos, name)?,
             command,
-            if_missing: if_missing_opt(opts, name)?,
         },
         "doctor" => Cmd::Doctor,
         _ => Cmd::Langs,
@@ -454,11 +377,7 @@ fn format_opt(opts: &HashMap<&'static str, String>, name: &'static str) -> Resul
         pick(
             "--format",
             v,
-            &[
-                ("text", Format::Text),
-                ("json", Format::Json),
-                ("github", Format::Github),
-            ],
+            &[("text", Format::Text), ("json", Format::Json)],
             name,
         )
     })
@@ -470,20 +389,6 @@ fn layout_opt(opts: &HashMap<&'static str, String>, name: &'static str) -> Resul
             "--layout",
             v,
             &[("home", Layout::Home), ("chezmoi", Layout::Chezmoi)],
-            name,
-        )
-    })
-}
-
-fn if_missing_opt(
-    opts: &HashMap<&'static str, String>,
-    name: &'static str,
-) -> Result<IfMissing, Parsed> {
-    opts.get("if-missing").map_or(Ok(IfMissing::Block), |v| {
-        pick(
-            "--if-missing",
-            v,
-            &[("block", IfMissing::Block), ("warn", IfMissing::Warn)],
             name,
         )
     })
@@ -512,8 +417,6 @@ fn print_what(pos: &[String], name: &'static str) -> Result<PrintWhat, Parsed> {
         &[
             ("claude-settings", PrintWhat::ClaudeSettings),
             ("global-config", PrintWhat::GlobalConfig),
-            ("git-hook", PrintWhat::GitHook),
-            ("hook-names", PrintWhat::HookNames),
         ],
         name,
     )

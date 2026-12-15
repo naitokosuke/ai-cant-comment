@@ -1,9 +1,10 @@
 use crate::config::Config;
 use crate::extract::{self, Comment, Kind};
 use crate::lang::Lang;
-use crate::ledger::{self, Ledger};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -12,7 +13,6 @@ pub enum Status {
     Violation,
     Pragma(String),
     AllowedKind(String),
-    Approved,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -30,6 +30,20 @@ impl Finding {
     pub fn is_violation(&self) -> bool {
         self.status == Status::Violation
     }
+}
+
+pub fn path_key(key: &Path) -> String {
+    key.to_string_lossy().replace('\\', "/")
+}
+
+pub fn fingerprint(normalized_text: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(normalized_text.as_bytes());
+    let d = h.finalize();
+    d.iter().take(8).fold(String::new(), |mut s, b| {
+        _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 pub fn diff_new<'a>(old: &[Comment], new: &'a [Comment]) -> Vec<&'a Comment> {
@@ -52,18 +66,8 @@ pub fn detect_lang(cfg: &Config, rel: &Path, content: &str) -> Option<Lang> {
     Lang::detect(rel, Some(content), &cfg.raw.languages)
 }
 
-pub fn analyze(
-    cfg: &Config,
-    rel: &Path,
-    old_src: Option<&str>,
-    new_src: &str,
-    ledger: &Ledger,
-) -> Vec<Finding> {
-    if !cfg.enabled
-        || !cfg.is_checked(rel)
-        || new_src.len() > cfg.raw.max_file_bytes
-        || new_src.contains('\0')
-    {
+pub fn analyze(cfg: &Config, rel: &Path, old_src: Option<&str>, new_src: &str) -> Vec<Finding> {
+    if !cfg.is_checked(rel) || new_src.len() > cfg.raw.max_file_bytes || new_src.contains('\0') {
         return vec![];
     }
     let Some(lang) = detect_lang(cfg, rel, new_src) else {
@@ -77,20 +81,18 @@ pub fn analyze(
     let added = diff_new(&old_comments, &new_comments);
     added
         .into_iter()
-        .map(|c| classify(cfg, rel, lang, c, ledger))
+        .map(|c| classify(cfg, rel, lang, c))
         .collect()
 }
 
-pub fn classify(cfg: &Config, rel: &Path, lang: Lang, c: &Comment, ledger: &Ledger) -> Finding {
-    let fp = ledger::fingerprint(rel, &c.normalized());
+pub fn classify(cfg: &Config, rel: &Path, lang: Lang, c: &Comment) -> Finding {
+    let fp = fingerprint(&c.normalized());
     let status = if let Some(p) = cfg.pragma_match(&c.body(), c.line, c.start) {
         Status::Pragma(p)
     } else if c.kind == Kind::Doc && cfg.raw.allow_doc_comments {
         Status::AllowedKind("allow_doc_comments".into())
     } else if c.kind == Kind::Docstring && cfg.raw.allow_docstrings {
         Status::AllowedKind("allow_docstrings".into())
-    } else if ledger.contains(rel, &fp) {
-        Status::Approved
     } else {
         Status::Violation
     };
@@ -103,6 +105,6 @@ pub fn classify(cfg: &Config, rel: &Path, lang: Lang, c: &Comment, ledger: &Ledg
     }
 }
 
-pub fn all_comments(cfg: &Config, rel: &Path, src: &str, ledger: &Ledger) -> Vec<Finding> {
-    analyze(cfg, rel, None, src, ledger)
+pub fn all_comments(cfg: &Config, rel: &Path, src: &str) -> Vec<Finding> {
+    analyze(cfg, rel, None, src)
 }

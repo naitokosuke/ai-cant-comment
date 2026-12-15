@@ -1,7 +1,6 @@
 {
   lib,
   rustPlatform,
-  git,
 }:
 let
   cargo = lib.importTOML ../Cargo.toml;
@@ -23,8 +22,6 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
-
-  nativeCheckInputs = [ git ];
 
   meta = {
     inherit (cargo.package) description;

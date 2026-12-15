@@ -1,8 +1,7 @@
 use crate::analyze::{self, Finding};
-use crate::config::Config;
-use crate::git::Mode;
-use crate::ledger::Ledger;
-use crate::{guard, report, scan, state};
+use crate::config::{self, Config};
+use crate::snapshot::{self, Snapshot};
+use crate::{guard, report, state};
 use anyhow::Result;
 use serde_json::Value;
 use std::io::Read;
@@ -10,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub enum Outcome {
     Allow(Option<String>),
+    Notice(String),
     Block(String),
 }
 
@@ -31,6 +31,14 @@ fn cwd_of(input: &Value) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn project_root(input: &Value) -> PathBuf {
+    let dir = std::env::var_os("CLAUDE_PROJECT_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| cwd_of(input));
+    std::fs::canonicalize(&dir).unwrap_or(dir)
 }
 
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
@@ -79,7 +87,6 @@ struct PlannedWrite {
     path: PathBuf,
     old: Option<String>,
     new: String,
-    snippet: bool,
 }
 
 fn plan_write(tool: &str, ti: &Value, cwd: &Path) -> Option<PlannedWrite> {
@@ -102,7 +109,6 @@ fn plan_write(tool: &str, ti: &Value, cwd: &Path) -> Option<PlannedWrite> {
             path: path.with_extension("py"),
             old: Some(old),
             new,
-            snippet: true,
         });
     }
     let change = match tool {
@@ -111,7 +117,6 @@ fn plan_write(tool: &str, ti: &Value, cwd: &Path) -> Option<PlannedWrite> {
         _ => Change {
             old: disk,
             new: s(ti, "content")?.to_owned(),
-            snippet: false,
         },
     };
     Some(PlannedWrite {
@@ -119,14 +124,12 @@ fn plan_write(tool: &str, ti: &Value, cwd: &Path) -> Option<PlannedWrite> {
         path,
         old: change.old,
         new: change.new,
-        snippet: change.snippet,
     })
 }
 
 struct Change {
     old: Option<String>,
     new: String,
-    snippet: bool,
 }
 
 fn replace_all(v: &Value) -> bool {
@@ -142,15 +145,10 @@ fn edit_change(ti: &Value, disk: Option<String>) -> Change {
         .as_deref()
         .and_then(|d| apply_edit(d, old_s, new_s, replace_all(ti)))
     {
-        Some(new) => Change {
-            old: disk,
-            new,
-            snippet: false,
-        },
+        Some(new) => Change { old: disk, new },
         None => Change {
             old: Some(old_s.to_owned()),
             new: new_s.to_owned(),
-            snippet: true,
         },
     }
 }
@@ -167,7 +165,6 @@ fn multi_edit_change(ti: &Value, disk: Option<String>) -> Option<Change> {
             return Some(Change {
                 old: Some(olds.join("\n")),
                 new: news.join("\n"),
-                snippet: true,
             });
         };
         cur = next;
@@ -175,7 +172,6 @@ fn multi_edit_change(ti: &Value, disk: Option<String>) -> Option<Change> {
     Some(Change {
         old: disk,
         new: cur,
-        snippet: false,
     })
 }
 
@@ -212,14 +208,14 @@ pub fn pre_tool_use(input: &Value) -> Result<Outcome> {
     let tool = s(input, "tool_name").unwrap_or("");
     let ti = input.get("tool_input").cloned().unwrap_or(Value::Null);
     let cwd = cwd_of(input);
+    let cfg = Config::load()?;
 
     if matches!(tool, "Bash" | "PowerShell" | "Monitor") {
-        let cfg = Config::load(&scan::root_for(&cwd))?;
         if !cfg.raw.guard_shell {
             return Ok(Outcome::Allow(None));
         }
         let cmd = s(&ti, "command").unwrap_or("");
-        return Ok(match guard::check(cmd, cfg.enabled)? {
+        return Ok(match guard::check(cmd)? {
             Some(reason) => Outcome::Block(guard::message(reason)),
             None => Outcome::Allow(None),
         });
@@ -228,77 +224,52 @@ pub fn pre_tool_use(input: &Value) -> Result<Outcome> {
     let Some(plan) = plan_write(tool, &ti, &cwd) else {
         return Ok(Outcome::Allow(None));
     };
-    let cwd_c = std::fs::canonicalize(&cwd).unwrap_or(cwd.clone());
-    let root = plan
-        .path
-        .parent()
-        .and_then(crate::config::find_root_opt)
-        .or_else(|| crate::config::find_root_opt(&cwd_c))
-        .unwrap_or(cwd_c);
-    let cfg = Config::load(&root)?;
-    let rel = cfg.rel(&plan.path);
+    let root = project_root(input);
+    let key = config::key(&root, &plan.path);
+    let off = cfg.off_for(&plan.path);
 
-    let shown = if rel.is_absolute() {
+    let shown = if key.is_absolute() {
         plan.raw.clone()
     } else {
-        rel.clone()
+        key.clone()
     };
     let reserved = |what: &str| {
         Outcome::Block(format!(
-            "BLOCKED by ai-cant-comment: {} is {what}. It controls the no-comment rule, its approvals or the hooks that enforce it, so only the human user may change it. \
+            "BLOCKED by ai-cant-comment: {} is {what}. It controls the no-comment rule, its grants or the hooks that enforce it, so only the human user may change it. \
 Do not edit it or work around this. If a change is needed, ask the user to make it.",
             shown.display()
         ))
     };
-    if (!rel.is_absolute() && cfg.is_protected(&rel))
-        || cfg.is_protected(&plan.raw)
-        || cfg.is_protected(&plan.path)
+    let on = off.is_none();
+    if cfg.is_protected(&key, on)
+        || cfg.is_protected(&plan.raw, on)
+        || cfg.is_protected(&plan.path, on)
     {
         return Ok(reserved("reserved for the human user"));
     }
     if let Some(t) = crate::protect::global_target(&plan.raw, &plan.path) {
         return Ok(reserved(&format!(
-            "inside {} (global ai-cant-comment / Claude Code / git hook settings)",
+            "inside {} (global ai-cant-comment or Claude Code settings)",
             t.display()
         )));
     }
-    if tool != "NotebookEdit"
-        && crate::protect::is_gitconfig(&plan.raw, &plan.path)
-        && crate::protect::gitconfig_change_is_sensitive(plan.old.as_deref(), &plan.new)
-    {
-        return Ok(reserved(
-            "a git config file, and this edit changes core.hooksPath or [include] lines",
-        ));
-    }
-    if rel.is_absolute() {
+    if !on {
         return Ok(Outcome::Allow(None));
     }
 
-    let mut ledger = Ledger::load(&cfg.ledger_path())?;
-    let findings = if plan.snippet {
-        snippet_findings(&cfg, &rel, plan.old.as_deref(), &plan.new, &ledger)
-    } else {
-        analyze::analyze(&cfg, &rel, plan.old.as_deref(), &plan.new, &ledger)
-    };
+    let findings = analyze::analyze(&cfg, &key, plan.old.as_deref(), &plan.new);
     let violations: Vec<&Finding> = findings.iter().filter(|f| f.is_violation()).collect();
     if violations.is_empty() {
         return Ok(Outcome::Allow(None));
     }
-    if let Some(g) = grant_for(input, &cfg) {
-        if g.covers(&rel) {
-            for f in &violations {
-                ledger.add(&f.path, &f.fingerprint, &f.comment.text);
-            }
-            ledger.save()?;
-            return Ok(Outcome::Allow(Some(format!(
-                "ai-cant-comment: {} comment(s) in {} allowed by the user's grant and recorded in {}",
-                violations.len(),
-                rel.display(),
-                cfg.raw.ledger
-            ))));
-        }
+    if grant_for(input, &cfg).is_some_and(|g| g.covers(&key)) {
+        return Ok(Outcome::Allow(Some(format!(
+            "ai-cant-comment: {} comment(s) in {} allowed by the user's grant",
+            violations.len(),
+            key.display()
+        ))));
     }
-    let ctx = format!("this {tool} on {}", rel.display());
+    let ctx = format!("this {tool} on {}", key.display());
     Ok(Outcome::Block(report::agent_message(
         &violations,
         &cfg.raw.grant_token,
@@ -306,69 +277,48 @@ Do not edit it or work around this. If a change is needed, ask the user to make 
     )))
 }
 
-fn snippet_findings(
-    cfg: &Config,
-    rel: &Path,
-    old: Option<&str>,
-    new: &str,
-    ledger: &Ledger,
-) -> Vec<Finding> {
-    analyze::analyze(cfg, rel, old, new, ledger)
-}
-
 pub fn user_prompt_submit(input: &Value) -> Result<Outcome> {
-    let cwd = cwd_of(input);
-    let root = scan::root_for(&cwd);
-    let cfg = Config::load(&root)?;
+    let cfg = Config::load()?;
     let Some(sid) = s(input, "session_id") else {
         return Ok(Outcome::Allow(None));
     };
-    let prompt = s(input, "prompt").unwrap_or("");
-
-    if let Some(fps) = current_violation_fps(&cfg) {
-        drop(state::save_baseline(sid, &fps));
+    let outcome = grant_from_prompt(&cfg, sid, s(input, "prompt").unwrap_or(""))?;
+    let root = project_root(input);
+    if cfg.off_for(&root).is_none() {
+        let snap = Snapshot::take(&cfg, &root, snapshot::load(sid).as_ref());
+        snapshot::save(sid, &snap)?;
     }
-
-    if let Some(globs) = state::parse_grant(prompt, &cfg.raw.grant_token) {
-        if let Some(why) = crate::ancestry::launched_by_agent() {
-            state::clear_grant(sid);
-            return Ok(Outcome::Block(format!(
-                "ai-cant-comment: [[{}]] was not accepted, because {why}. \
-An agent that starts another agent cannot grant itself permission to add comments. \
-Type the grant in a Claude Code session that you started yourself.",
-                cfg.raw.grant_token
-            )));
-        }
-        let scope = if globs.is_empty() {
-            "all files".to_owned()
-        } else {
-            globs.join(", ")
-        };
-        state::save_grant(&state::Grant {
-            session_id: sid.to_owned(),
-            created_at: state::now(),
-            globs,
-        })?;
-        Ok(Outcome::Allow(Some(format!(
-                    "[ai-cant-comment] The user explicitly allowed adding code comments for this turn only (scope: {scope}). \
-    Comments you add now are recorded as human-approved. Add only comments the user asked for or that are clearly necessary."
-                ))))
-    } else {
-        state::clear_grant(sid);
-        Ok(Outcome::Allow(None))
-    }
+    Ok(outcome)
 }
 
-fn current_violation_fps(cfg: &Config) -> Option<Vec<String>> {
-    crate::git::toplevel(&cfg.root)?;
-    let ledger = Ledger::load(&cfg.ledger_path()).ok()?;
-    let res = scan::scan_git(cfg, Mode::Worktree, &ledger).ok()?;
-    Some(
-        res.violations()
-            .iter()
-            .map(|f| f.fingerprint.clone())
-            .collect(),
-    )
+fn grant_from_prompt(cfg: &Config, sid: &str, prompt: &str) -> Result<Outcome> {
+    let Some(globs) = state::parse_grant(prompt, &cfg.raw.grant_token) else {
+        state::clear_grant(sid);
+        return Ok(Outcome::Allow(None));
+    };
+    if let Some(why) = crate::ancestry::launched_by_agent() {
+        state::clear_grant(sid);
+        return Ok(Outcome::Block(format!(
+            "ai-cant-comment: [[{}]] was not accepted, because {why}. \
+An agent that starts another agent cannot grant itself permission to add comments. \
+Type the grant in a Claude Code session that you started yourself.",
+            cfg.raw.grant_token
+        )));
+    }
+    let scope = if globs.is_empty() {
+        "all files".to_owned()
+    } else {
+        globs.join(", ")
+    };
+    state::save_grant(&state::Grant {
+        session_id: sid.to_owned(),
+        created_at: state::now(),
+        globs,
+    })?;
+    Ok(Outcome::Allow(Some(format!(
+        "[ai-cant-comment] The user explicitly allowed adding code comments for this turn only (scope: {scope}). \
+Add only comments the user asked for or that are clearly necessary."
+    ))))
 }
 
 pub fn stop(input: &Value) -> Result<Outcome> {
@@ -379,52 +329,41 @@ pub fn stop(input: &Value) -> Result<Outcome> {
     {
         return Ok(Outcome::Allow(None));
     }
-    let cwd = cwd_of(input);
-    let root = scan::root_for(&cwd);
-    let cfg = Config::load(&root)?;
-    if crate::git::toplevel(&cfg.root).is_none() {
-        return Ok(Outcome::Allow(None));
-    }
+    let cfg = Config::load()?;
+    let root = project_root(input);
     let Some(sid) = s(input, "session_id") else {
         return Ok(Outcome::Allow(None));
     };
-    let mut ledger = Ledger::load(&cfg.ledger_path())?;
-    let res = scan::scan_git(&cfg, Mode::Worktree, &ledger)?;
-    let Some(baseline) = state::load_baseline(sid) else {
-        let fps: Vec<String> = res
-            .violations()
-            .iter()
-            .map(|f| f.fingerprint.clone())
-            .collect();
-        drop(state::save_baseline(sid, &fps));
+    if cfg.off_for(&root).is_some() {
+        return Ok(Outcome::Allow(None));
+    }
+    let Some(before) = snapshot::load(sid).filter(|b| b.root == root) else {
+        let snap = Snapshot::take(&cfg, &root, None);
+        snapshot::save(sid, &snap)?;
         return Ok(Outcome::Allow(None));
     };
-    let fresh: Vec<&Finding> = res
-        .violations()
-        .into_iter()
-        .filter(|f| !baseline.contains(&f.fingerprint))
-        .collect();
-    if fresh.is_empty() {
-        return Ok(Outcome::Allow(None));
-    }
+    let fresh = before.fresh(&cfg);
     let grant = grant_for(input, &cfg);
-    let (granted, blocked): (Vec<&Finding>, Vec<&Finding>) = fresh
-        .into_iter()
-        .partition(|f| grant.as_ref().is_some_and(|g| g.covers(&f.path)));
-    if !granted.is_empty() {
-        for f in &granted {
-            ledger.add(&f.path, &f.fingerprint, &f.comment.text);
-        }
-        ledger.save()?;
+    let blocked: Vec<&Finding> = fresh
+        .findings
+        .iter()
+        .filter(|f| !grant.as_ref().is_some_and(|g| g.covers(&f.path)))
+        .collect();
+    if !blocked.is_empty() {
+        return Ok(Outcome::Block(report::agent_message(
+            &blocked,
+            &cfg.raw.grant_token,
+            "your work in this turn (files changed outside the Edit/Write tools)",
+        )));
     }
-    if blocked.is_empty() {
-        return Ok(Outcome::Allow(None));
+    if !fresh.complete {
+        return Ok(Outcome::Notice(format!(
+            "ai-cant-comment: only the first {} files under {} were checked for comments written through the shell (max_scan_files in the global config)",
+            cfg.raw.max_scan_files,
+            root.display()
+        )));
     }
-    Ok(Outcome::Block(report::agent_message(
-        &blocked,
-        &cfg.raw.grant_token,
-        "your work in this turn (files changed outside the Edit/Write tools)",
-    )))
+    Ok(Outcome::Allow(None))
 }
 
 pub fn settings_candidates(root: &Path) -> Vec<PathBuf> {
@@ -446,8 +385,7 @@ pub fn config_change(input: &Value) -> Outcome {
     if s(input, "source") == Some("policy_settings") || s(input, "source") == Some("skills") {
         return Outcome::Allow(None);
     }
-    let cwd = cwd_of(input);
-    let root = scan::root_for(&cwd);
+    let root = project_root(input);
     if let Some(fp) = s(input, "file_path") {
         if let Ok(text) = std::fs::read_to_string(fp) {
             if let Ok(v) = serde_json::from_str::<Value>(&text) {
@@ -473,13 +411,12 @@ pub fn config_change(input: &Value) -> Outcome {
 }
 
 pub fn session_start(input: &Value) -> Result<Outcome> {
-    let cwd = cwd_of(input);
-    let cfg = Config::load(&scan::root_for(&cwd))?;
-    if !cfg.enabled {
+    let cfg = Config::load()?;
+    if cfg.off_for(&project_root(input)).is_some() {
         return Ok(Outcome::Allow(None));
     }
     Ok(Outcome::Allow(Some(format!(
-        "[ai-cant-comment] This repository forbids adding code comments, docstrings and doc comments. Write self-explanatory code instead; edits that add comments are rejected automatically. Tool directives such as `# noqa` or `// eslint-disable-next-line` are fine. Only the user can allow comments, by writing [[{}]] in a message.",
+        "[ai-cant-comment] The user forbids adding code comments, docstrings and doc comments. Write self-explanatory code instead; edits that add comments are rejected automatically. Tool directives such as `# noqa` or `// eslint-disable-next-line` are fine. Only the user can allow comments, by writing [[{}]] in a message.",
         cfg.raw.grant_token
     ))))
 }

@@ -35,10 +35,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: python3 scripts/approve_pty_test.py target/debug/ai-cant-comment
       - run: nixfmt --check flake.nix nix/*.nix
       - name: Scan this repository with itself
-        run: cargo run --quiet --locked -- check --all src tests scripts nix flake.nix action.yml .github
+        run: cargo run --quiet --locked -- check src tests nix flake.nix .github
 
   nix:
     name: nix flake check
@@ -48,12 +47,3 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - run: nix flake check -L
 
-  dogfood:
-    name: no unapproved comments
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - uses: ./

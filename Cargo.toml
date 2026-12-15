@@ -1,6 +1,6 @@
 [package]
 name = "ai-cant-comment"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Statically forbid comments that AI coding agents add, unless a human explicitly allows them"
 license = "MIT"

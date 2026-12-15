@@ -5,8 +5,6 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_FILE: &str = ".ai-cant-comment.toml";
-pub const DEFAULT_LEDGER: &str = ".ai-cant-comment-approved";
 pub const DEFAULT_GRANT_TOKEN: &str = "allow-comments";
 
 #[derive(Debug, Clone)]
@@ -22,12 +20,12 @@ pub struct RawConfig {
     pub disable_pragmas: Vec<String>,
     pub allow_patterns: Vec<String>,
     pub languages: BTreeMap<String, String>,
-    pub ledger: String,
     pub grant_token: String,
     pub grant_ttl_minutes: u64,
     pub protected_paths: Vec<String>,
     pub guard_shell: bool,
     pub max_file_bytes: usize,
+    pub max_scan_files: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -44,12 +42,12 @@ pub struct PartialConfig {
     pub disable_pragmas: Option<Vec<String>>,
     pub allow_patterns: Option<Vec<String>>,
     pub languages: Option<BTreeMap<String, String>>,
-    pub ledger: Option<String>,
     pub grant_token: Option<String>,
     pub grant_ttl_minutes: Option<u64>,
     pub protected_paths: Option<Vec<String>>,
     pub guard_shell: Option<bool>,
     pub max_file_bytes: Option<usize>,
+    pub max_scan_files: Option<usize>,
 }
 
 fn union(dst: &mut Vec<String>, src: Option<Vec<String>>) {
@@ -83,9 +81,6 @@ impl RawConfig {
         union(&mut self.disable_pragmas, p.disable_pragmas);
         union(&mut self.allow_patterns, p.allow_patterns);
         self.languages.extend(p.languages.unwrap_or_default());
-        if let Some(v) = p.ledger {
-            self.ledger = v;
-        }
         if let Some(v) = p.grant_token {
             self.grant_token = v;
         }
@@ -99,6 +94,9 @@ impl RawConfig {
         if let Some(v) = p.max_file_bytes {
             self.max_file_bytes = v;
         }
+        if let Some(v) = p.max_scan_files {
+            self.max_scan_files = v;
+        }
     }
 }
 
@@ -110,18 +108,21 @@ impl Default for RawConfig {
             skip_repos: vec![],
             include: vec![],
             exclude: vec![
+                "**/.git/**".into(),
                 "**/node_modules/**".into(),
                 "**/vendor/**".into(),
                 "**/third_party/**".into(),
                 "**/dist/**".into(),
                 "**/build/**".into(),
                 "**/target/**".into(),
+                "**/.venv/**".into(),
+                "**/__pycache__/**".into(),
+                "**/.direnv/**".into(),
                 "**/*.min.js".into(),
                 "**/*.min.css".into(),
                 "**/*.generated.*".into(),
                 "**/*.pb.go".into(),
                 "**/*_pb2.py".into(),
-                CONFIG_FILE.into(),
                 "**/.config/ai-cant-comment/config.toml".into(),
                 "**/*dot_config/ai-cant-comment/*config.toml*".into(),
             ],
@@ -131,42 +132,25 @@ impl Default for RawConfig {
             disable_pragmas: vec![],
             allow_patterns: vec![],
             languages: BTreeMap::new(),
-            ledger: DEFAULT_LEDGER.into(),
             grant_token: DEFAULT_GRANT_TOKEN.into(),
             grant_ttl_minutes: 120,
-            protected_paths: default_protected(),
+            protected_paths: vec![],
             guard_shell: true,
             max_file_bytes: 2_000_000,
+            max_scan_files: 20_000,
         }
     }
 }
 
 pub fn self_protected() -> Vec<String> {
     vec![
-        CONFIG_FILE.into(),
-        DEFAULT_LEDGER.into(),
         "**/.claude/settings.json".into(),
         "**/.claude/settings.local.json".into(),
         "**/.config/ai-cant-comment/**".into(),
         "**/*dot_config/ai-cant-comment/**".into(),
-        "**/.config/git/hooks/**".into(),
-        "**/*dot_config/*git/*hooks/**".into(),
         "**/*dot_claude/*settings*.json*".into(),
         "**/ai-cant-comment.nix".into(),
     ]
-}
-
-pub fn default_protected() -> Vec<String> {
-    let mut v = self_protected();
-    v.extend([
-        ".git/**".to_owned(),
-        ".husky/**".into(),
-        ".pre-commit-config.yaml".into(),
-        "lefthook.yml".into(),
-        "lefthook.yaml".into(),
-        ".github/workflows/ai-cant-comment*.yml".into(),
-    ]);
-    v
 }
 
 pub struct Pragma {
@@ -267,18 +251,15 @@ pub fn default_pragmas() -> Result<Vec<Pragma>, regex::Error> {
 }
 
 pub struct Config {
-    pub root: PathBuf,
     pub raw: RawConfig,
-    pub enabled: bool,
-    pub disabled_by: Option<String>,
-    pub global_source: Option<PathBuf>,
     include: Option<GlobSet>,
     exclude: GlobSet,
     protected: GlobSet,
     self_protected: GlobSet,
+    only: GlobSet,
+    skip: GlobSet,
     pub pragmas: Vec<Pragma>,
     pub allow_patterns: Vec<Regex>,
-    pub source: Option<PathBuf>,
 }
 
 fn build_globs(pats: &[String]) -> Result<GlobSet> {
@@ -292,20 +273,31 @@ fn build_globs(pats: &[String]) -> Result<GlobSet> {
     Ok(b.build()?)
 }
 
+fn dir_globs(pats: &[String]) -> Result<GlobSet> {
+    let mut b = GlobSetBuilder::new();
+    for p in pats {
+        let e = expand_tilde(p).to_string_lossy().replace('\\', "/");
+        let e = e.trim_end_matches('/').to_owned();
+        b.add(Glob::new(&e).with_context(|| format!("invalid directory glob: {p}"))?);
+        if !e.ends_with("**") {
+            b.add(Glob::new(&format!("{e}/**"))?);
+        }
+    }
+    Ok(b.build()?)
+}
+
 impl Config {
-    pub fn from_raw(root: PathBuf, raw: RawConfig, source: Option<PathBuf>) -> Result<Config> {
+    pub fn from_raw(raw: RawConfig) -> Result<Config> {
         let include = if raw.include.is_empty() {
             None
         } else {
             Some(build_globs(&raw.include)?)
         };
-        let mut excl = raw.exclude.clone();
-        excl.push(raw.ledger.clone());
-        let exclude = build_globs(&excl)?;
-        let protected = build_globs(&raw.protected_paths)?;
-        let mut sp = self_protected();
-        sp.push(raw.ledger.clone());
-        let self_protected = build_globs(&sp)?;
+        let exclude = build_globs(&raw.exclude)?;
+        let mut protected = self_protected();
+        protected.extend(raw.protected_paths.iter().cloned());
+        let protected = build_globs(&protected)?;
+        let self_protected = build_globs(&self_protected())?;
         let pragmas = if raw.default_pragmas {
             default_pragmas()?
                 .into_iter()
@@ -319,90 +311,70 @@ impl Config {
             .iter()
             .map(|p| Regex::new(p).with_context(|| format!("invalid allow_patterns regex: {p}")))
             .collect::<Result<Vec<_>>>()?;
-        let enabled = raw.enabled;
-        let disabled_by = if enabled {
-            None
-        } else {
-            Some("enabled = false".into())
-        };
         Ok(Config {
-            root,
-            raw,
-            enabled,
-            disabled_by,
-            global_source: None,
             include,
             exclude,
             protected,
             self_protected,
+            only: dir_globs(&raw.only_repos)?,
+            skip: dir_globs(&raw.skip_repos)?,
             pragmas,
             allow_patterns,
-            source,
+            raw,
         })
     }
 
-    pub fn load(root: &Path) -> Result<Config> {
+    pub fn load() -> Result<Config> {
         let mut raw = RawConfig::default();
-        let global = global_config_path().filter(|p| p.is_file());
-        if let Some(g) = &global {
-            raw.apply(parse_partial(g)?);
+        if let Some(g) = global_config_path().filter(|p| p.is_file()) {
+            raw.apply(parse_partial(&g)?);
         }
-        let out_of_scope = repo_in_scope(root, &raw.only_repos, &raw.skip_repos)?;
-        let path = root.join(CONFIG_FILE);
-        let (repo, source) = if path.is_file() {
-            (Some(parse_partial(&path)?), Some(path))
-        } else {
-            (None, None)
-        };
-        let repo_enabled = repo.as_ref().and_then(|r| r.enabled);
-        if let Some(r) = repo {
-            raw.apply(r);
-        }
-        let mut cfg = Config::from_raw(root.to_path_buf(), raw, source)?;
-        cfg.global_source = global;
-        match (repo_enabled, out_of_scope) {
-            (Some(true), _) => {
-                cfg.enabled = true;
-                cfg.disabled_by = None;
-            }
-            (Some(false), _) => cfg.disabled_by = Some(format!("enabled = false in {CONFIG_FILE}")),
-            (None, _) if !cfg.enabled => {
-                cfg.disabled_by = Some("enabled = false in the global config".into());
-            }
-            (None, Some(why)) => {
-                cfg.enabled = false;
-                cfg.disabled_by = Some(why);
-            }
-            (None, None) => {}
-        }
-        Ok(cfg)
+        Config::from_raw(raw)
     }
 
-    pub fn rel(&self, path: &Path) -> PathBuf {
-        path.strip_prefix(&self.root)
-            .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
+    pub fn off_for(&self, path: &Path) -> Option<String> {
+        if !self.raw.enabled {
+            return Some("enabled = false in the global config".into());
+        }
+        let candidates = [
+            path.to_path_buf(),
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        ];
+        if !self.raw.only_repos.is_empty() && !candidates.iter().any(|c| self.only.is_match(c)) {
+            return Some(
+                "it is not under a directory listed in only_repos of the global config".into(),
+            );
+        }
+        if candidates.iter().any(|c| self.skip.is_match(c)) {
+            return Some(
+                "it is under a directory listed in skip_repos of the global config".into(),
+            );
+        }
+        None
     }
 
-    pub fn is_checked(&self, rel: &Path) -> bool {
-        if self.exclude.is_match(rel) {
+    pub fn is_checked(&self, key: &Path) -> bool {
+        let key = &match_key(key);
+        if self.exclude.is_match(key) {
             return false;
         }
         match &self.include {
-            Some(inc) => inc.is_match(rel),
+            Some(inc) => inc.is_match(key),
             None => true,
         }
     }
 
-    pub fn is_protected(&self, rel: &Path) -> bool {
-        if self.enabled {
-            self.protected.is_match(rel)
-        } else {
-            self.self_protected.is_match(rel)
-        }
+    pub fn is_excluded_dir(&self, key: &Path) -> bool {
+        let key = &match_key(key);
+        self.exclude.is_match(key) || self.exclude.is_match(key.join("_"))
     }
 
-    pub fn ledger_path(&self) -> PathBuf {
-        self.root.join(&self.raw.ledger)
+    pub fn is_protected(&self, key: &Path, on: bool) -> bool {
+        if on {
+            self.protected.is_match(key)
+        } else {
+            self.self_protected.is_match(key)
+        }
     }
 
     pub fn pragma_match(&self, body: &str, line: usize, start: usize) -> Option<String> {
@@ -428,24 +400,18 @@ impl Config {
     }
 }
 
-pub fn find_root_opt(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(d) = cur {
-        if d.is_dir() && (d.join(CONFIG_FILE).is_file() || d.join(".git").exists()) {
-            return Some(d.to_path_buf());
+fn match_key(key: &Path) -> PathBuf {
+    if key.is_absolute() {
+        if let Some(rest) = home().and_then(|h| key.strip_prefix(h).ok().map(Path::to_path_buf)) {
+            return rest;
         }
-        cur = d.parent();
     }
-    None
+    key.to_path_buf()
 }
 
-pub fn find_root(start: &Path) -> PathBuf {
-    let start = if start.is_file() {
-        start.parent().unwrap_or(start)
-    } else {
-        start
-    };
-    find_root_opt(start).unwrap_or_else(|| start.to_path_buf())
+pub fn key(root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(root)
+        .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
 }
 
 fn parse_partial(path: &Path) -> Result<PartialConfig> {
@@ -489,40 +455,4 @@ pub fn expand_tilde(p: &str) -> PathBuf {
         }
     }
     PathBuf::from(p)
-}
-
-fn repo_globs(pats: &[String]) -> Result<GlobSet> {
-    let mut b = GlobSetBuilder::new();
-    for p in pats {
-        let e = expand_tilde(p).to_string_lossy().replace('\\', "/");
-        let e = e.trim_end_matches('/').to_owned();
-        b.add(Glob::new(&e).with_context(|| format!("invalid repo glob: {p}"))?);
-        if !e.ends_with("**") {
-            b.add(Glob::new(&format!("{e}/**"))?);
-        }
-    }
-    Ok(b.build()?)
-}
-
-fn repo_in_scope(root: &Path, only: &[String], skip: &[String]) -> Result<Option<String>> {
-    if only.is_empty() && skip.is_empty() {
-        return Ok(None);
-    }
-    let root_c = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let candidates = [root.to_path_buf(), root_c];
-    let hit = |pats: &[String]| -> Result<bool> {
-        let gs = repo_globs(pats)?;
-        Ok(candidates.iter().any(|c| gs.is_match(c)))
-    };
-    if !only.is_empty() && !hit(only)? {
-        return Ok(Some(
-            "this repository is not listed in only_repos of the global config".into(),
-        ));
-    }
-    if !skip.is_empty() && hit(skip)? {
-        return Ok(Some(
-            "this repository is listed in skip_repos of the global config".into(),
-        ));
-    }
-    Ok(None)
 }
