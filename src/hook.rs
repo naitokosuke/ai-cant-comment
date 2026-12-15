@@ -333,7 +333,7 @@ pub fn user_prompt_submit(input: &Value) -> Result<Outcome> {
         if let Some(why) = crate::ancestry::launched_by_agent() {
             state::clear_grant(sid);
             return Ok(Outcome::Block(format!(
-                "ai-cant-comment: [[{}]] was not accepted, because this Claude Code session did not come from you: {why}. \
+                "ai-cant-comment: [[{}]] was not accepted, because {why}. \
 An agent that starts another agent cannot grant itself permission to add comments. \
 Type the grant in a Claude Code session that you started yourself.",
                 cfg.raw.grant_token

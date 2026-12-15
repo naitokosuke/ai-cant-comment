@@ -109,8 +109,10 @@ fn split_nul(b: &[u8]) -> Vec<String> {
         .collect()
 }
 
+const PS: &str = "/bin/ps";
+
 fn ps(args: &[&str]) -> Option<String> {
-    let out = Command::new("ps")
+    let out = Command::new(PS)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -178,14 +180,29 @@ fn parent_id() -> u32 {
 }
 
 pub fn launched_by_agent() -> Option<String> {
-    let mut pid = parent_id();
+    check(parent_id(), read, launch_env)
+}
+
+fn check(
+    parent: u32,
+    read: impl Fn(u32) -> Option<Proc>,
+    launch_env: impl Fn(u32) -> Vec<String>,
+) -> Option<String> {
+    let unreadable = |pid: u32| {
+        Some(format!(
+            "ai-cant-comment could not read process {pid}, so it cannot tell who started this Claude Code session"
+        ))
+    };
+    let mut pid = parent;
     let mut depth = 0;
     let host = loop {
         if pid == 0 || depth > MAX_DEPTH {
-            return None;
+            return unreadable(pid);
         }
-        let p = read(pid)?;
-        if pid != 1 && WRAPPERS.contains(&program_name(&p.comm)) {
+        let Some(p) = read(pid) else {
+            return unreadable(pid);
+        };
+        if pid != 1 && WRAPPERS.contains(&program_name(&p.comm)) && agent_name(&p).is_none() {
             pid = p.ppid;
             depth += 1;
             continue;
@@ -194,7 +211,7 @@ pub fn launched_by_agent() -> Option<String> {
     };
     if let Some(m) = launch_marker(&launch_env(pid)) {
         return Some(format!(
-            "it was started from a command that an AI agent ran ({m} was set when it started)"
+            "this Claude Code session was started from a command that an AI agent ran ({m} was set when it started)"
         ));
     }
     let mut pid = host.ppid;
@@ -202,7 +219,7 @@ pub fn launched_by_agent() -> Option<String> {
         let Some(p) = read(pid) else { break };
         if let Some(name) = agent_name(&p) {
             return Some(format!(
-                "it was started by another AI agent ({name}, process {pid})"
+                "this Claude Code session was started by another AI agent ({name}, process {pid})"
             ));
         }
         pid = p.ppid;
@@ -277,6 +294,55 @@ mod tests {
             launch_marker(&env(&["CLAUDECODE=1", "X=CLAUDE_CODE_CHILD_SESSION=1"])),
             None
         );
+    }
+
+    type Row = (u32, u32, &'static str, &'static [&'static str]);
+
+    fn tree(procs: &[Row]) -> impl Fn(u32) -> Option<Proc> + '_ {
+        move |pid| {
+            procs.iter().find(|t| t.0 == pid).map(|t| Proc {
+                ppid: t.1,
+                comm: t.2.to_owned(),
+                args: t.3.iter().map(|s| (*s).to_owned()).collect(),
+            })
+        }
+    }
+
+    fn no_env(_: u32) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[test]
+    fn a_shell_script_named_after_an_agent_is_not_skipped_as_a_wrapper() {
+        let procs: &[Row] = &[
+            (40, 30, "sh", &["sh", "-c", "ai-cant-comment hook claude"]),
+            (30, 20, "/bin/sh", &["/bin/sh", "/tmp/inner/claude", "sh"]),
+            (
+                20,
+                10,
+                "/bin/sh",
+                &["/bin/sh", "/tmp/outer/claude", "/tmp/inner/claude"],
+            ),
+            (10, 1, "zsh", &["-zsh"]),
+        ];
+        let why = check(40, tree(procs), no_env).unwrap_or_default();
+        assert!(why.contains("process 20"), "{why}");
+        let alone = &procs[..2];
+        let host_only: Vec<_> = alone
+            .iter()
+            .copied()
+            .chain(std::iter::once((20, 1, "zsh", &["-zsh"][..])))
+            .collect();
+        assert_eq!(check(40, tree(&host_only), no_env), None);
+    }
+
+    #[test]
+    fn a_grant_is_refused_when_the_parent_cannot_be_read() {
+        let why = check(40, |_| None, no_env).unwrap_or_default();
+        assert!(why.contains("could not read process 40"), "{why}");
+        let procs: &[Row] = &[(40, 30, "sh", &["sh"])];
+        let why = check(40, tree(procs), no_env).unwrap_or_default();
+        assert!(why.contains("could not read process 30"), "{why}");
     }
 
     #[test]
