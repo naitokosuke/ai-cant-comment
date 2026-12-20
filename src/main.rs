@@ -11,6 +11,7 @@ mod protect;
 mod report;
 mod scan;
 mod setup;
+mod shell;
 mod snapshot;
 mod state;
 #[cfg(target_os = "macos")]

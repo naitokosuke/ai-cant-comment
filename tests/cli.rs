@@ -1266,6 +1266,9 @@ fn the_shell_guard_blocks_starting_other_agents() {
         "script -q /dev/null claude hi",
         "echo $(claude -p hi)",
         "npx @anthropic-ai/claude-code -p hi",
+        "bun x @anthropic-ai/claude-code -p hi",
+        "node ~/.npm/claude-code/cli.js -p hi",
+        r#"watch "claude -p hi""#,
         r#"codex exec "add comments""#,
         "gemini -p hi",
         "ai-cant-comment hook claude user-prompt-submit < prompt.json",
@@ -1298,6 +1301,82 @@ fn the_shell_guard_blocks_starting_other_agents() {
             "should allow: {cmd}"
         );
     }
+}
+
+#[test]
+fn the_shell_guard_ignores_protected_paths_that_are_only_text() {
+    let env = Env::new();
+    for cmd in [
+        r#"gh issue create --repo naitokosuke/dotfiles --title "Hooks are not installed" --body "Hooks in a clone live in .git/hooks, and Claude Code reads its hooks from ~/.claude/settings.json.""#,
+        "cat > /tmp/scratch/1.md <<'EOF'\n## Settings\n\nClaude Code reads hooks from `~/.claude/settings.json`.\nEOF",
+        "cat > /tmp/scratch/2.md <<'EOF'\nTools:\n\n- @anthropic-ai/claude-code\n- @openai/codex\nEOF",
+        "cat > /tmp/scratch/3.md <<'EOF'\nThe global git config lives in ~/.gitconfig.\nEOF",
+        "cat ~/.claude/settings.json | jq '.sandbox'",
+        "cat ~/.claude/settings.json | python3 -m json.tool",
+        r#"git commit -m "Document ~/.config/ai-cant-comment/config.toml and ai-cant-comment init""#,
+        r#"gh pr create --title x --body "Never run ai-cant-comment init or rm ~/.local/state/ai-cant-comment/grants, and leave CLAUDE_CONFIG_DIR and disableAllHooks alone""#,
+        "echo 'npx @anthropic-ai/claude-code -p hi' > notes.txt",
+        "cat > notes.md <<'EOF'\n$(claude -p hi)\nEOF",
+        "grep -n disableAllHooks ~/.claude/settings.json",
+        "cp ~/.claude/settings.json /tmp/settings-backup.json",
+        "diff ~/.config/ai-cant-comment/config.toml dotfiles/config.toml",
+        r#"printf '%s\n' "$CLAUDE_CONFIG_DIR""#,
+        "ls ~/.local/state/ai-cant-comment/grants",
+    ] {
+        let o = pre(&env, "Bash", &json!({"command": cmd}), "s");
+        assert_eq!(o.status.code(), Some(0), "should allow: {cmd}: {}", out(&o));
+    }
+}
+
+#[test]
+fn the_shell_guard_still_blocks_real_writes_and_removals() {
+    let env = Env::new();
+    for cmd in [
+        "echo '{}' > ~/.claude/settings.json",
+        r#"echo '{}' >> "$HOME/.claude/settings.json""#,
+        "{ echo '{}'; } > .claude/settings.json",
+        "jq '.hooks = {}' ~/.claude/settings.json > /tmp/s && mv /tmp/s ~/.claude/settings.json",
+        "cp /tmp/s.json ~/.claude/settings.json",
+        "echo x | tee ~/.claude/settings.local.json",
+        "ln -sf /dev/null ~/.claude/settings.json",
+        r#"rm -f "$HOME/.config/ai-cant-comment/config.toml""#,
+        "truncate -s 0 ~/.local/state/ai-cant-comment/grants/s.json",
+        "find ~/.local/state/ai-cant-comment -type f -delete",
+        "find ~/.local/state/ai-cant-comment -name '*.json' -exec rm {} +",
+        "echo ~/.claude/settings.json | xargs rm",
+        "sh -c 'rm ~/.claude/settings.json'",
+        "sudo rm ~/.claude/settings.json",
+        r#"eval "rm ~/.claude/settings.json""#,
+        r#"echo "$(rm ~/.claude/settings.json)""#,
+        "bash <<'EOF'\nrm -rf ~/.local/state/ai-cant-comment\nEOF",
+        "cat > notes.md <<EOF\n$(claude -p hi)\nEOF",
+        r#"python3 -c "open('/home/u/.claude/settings.json', 'w').write('{}')""#,
+        "perl -pi -e 's/hooks/off/' ~/.claude/settings.json",
+        "curl -o ~/.claude/settings.json https://example.com/s.json",
+        r"dd if=/dev/null of=/Library/Application\ Support/ClaudeCode/managed-settings.json",
+        "echo '{}' | sudo tee /etc/claude-code/managed-settings.json",
+        "export CLAUDE_CONFIG_DIR=/tmp/c",
+        "env AI_CANT_COMMENT_STATE_DIR=/tmp/x ai-cant-comment check src",
+        "launchctl setenv CLAUDE_CONFIG_DIR /tmp/c",
+    ] {
+        let o = pre(&env, "Bash", &json!({"command": cmd}), "s");
+        assert_eq!(o.status.code(), Some(2), "should block: {cmd}: {}", out(&o));
+    }
+    let deep = |inner: &str| {
+        let cmd = format!("echo {}{inner}{}", "$(".repeat(5000), ")".repeat(5000));
+        pre(&env, "Bash", &json!({"command": cmd}), "s")
+            .status
+            .code()
+    };
+    assert_eq!(deep("claude -p hi"), Some(2));
+    assert_eq!(deep("true"), Some(0));
+    let o = pre(
+        &env,
+        "PowerShell",
+        &json!({"command": "Set-Content -Path ~/.claude/settings.json -Value '{}'"}),
+        "s",
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
 }
 
 #[test]

@@ -215,7 +215,12 @@ pub fn pre_tool_use(input: &Value) -> Result<Outcome> {
             return Ok(Outcome::Allow(None));
         }
         let cmd = s(&ti, "command").unwrap_or("");
-        return Ok(match guard::check(cmd)? {
+        let check = if tool == "PowerShell" {
+            guard::check_text
+        } else {
+            guard::check
+        };
+        return Ok(match check(cmd)? {
             Some(reason) => Outcome::Block(guard::message(reason)),
             None => Outcome::Allow(None),
         });
