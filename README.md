@@ -31,11 +31,21 @@ What to do: redo the change WITHOUT these comments. ...
 
 Edits you make yourself in an editor are never checked. Nothing runs when you commit.
 
+### Files git ignores
+
+Files that git ignores are not checked, by any hook or by `check`, the way ripgrep and most linters skip them. Dependency sources that a package manager downloads into the project (for example a project-local `CARGO_HOME`) and build output come with comments of their own, and they are not the agent's work. The rules are read the way git reads them, without running `git`, by ripgrep's [`ignore`](https://docs.rs/ignore) crate:
+
+- `.gitignore` in the project, in its subdirectories and in its parent directories up to the root of the repository
+- `.git/info/exclude`, also from a linked worktree
+- the global excludes file: `core.excludesFile` in git's global or system config, or `~/.config/git/ignore` (`$XDG_CONFIG_HOME/git/ignore`) when it isn't set
+
+Outside a git repository nothing counts as ignored. A rule that can't be read is skipped and the others still apply. A path you give to `check` by name is checked even if git ignores it, and protected files stay protected either way. Set `respect_gitignore = false` to check ignored files too.
+
 ### How the `Stop` check works without git
 
 When you send a prompt, the `UserPromptSubmit` hook walks the project directory (`CLAUDE_PROJECT_DIR`, or the session's working directory) and records, for every source file, its size, its modification time in nanoseconds and the hashes of the comments it already has. This is the same stat-cache technique git's index and `make` use to notice changed files without reading them. The record goes to `~/.local/state/ai-cant-comment/snapshots/<session>.json`, and files whose size and time haven't changed since the last turn are reused instead of read again.
 
-At the end of the turn the `Stop` hook walks the directory again and reads only the files that are new or whose size or time changed. Comments in them that weren't in the record count as new; comments that only moved, even to another file, don't. Directories in `exclude` (such as `node_modules`, `target` and `.git`) are skipped, as are symlinks and files over `max_file_bytes`.
+At the end of the turn the `Stop` hook walks the directory again and reads only the files that are new or whose size or time changed. Comments in them that weren't in the record count as new; comments that only moved, even to another file, don't. Directories in `exclude` (such as `node_modules`, `target` and `.git`) are skipped, as are files git ignores, symlinks and files over `max_file_bytes`.
 
 Measured on Linux x86_64: the first prompt in a tree of 4,500 files takes about 0.7 s of CPU, later prompts about 60 ms, and the `Stop` check about 45 ms. In a very large directory only the first `max_scan_files` files (20,000 by default) are recorded, and the `Stop` hook says so in a message rather than silently checking less.
 
@@ -250,6 +260,7 @@ grant_token = "allow-comments"    # the word inside [[allow-comments]]
 grant_ttl_minutes = 120
 max_scan_files = 20000            # files recorded per turn for the Stop check
 max_file_bytes = 2000000          # larger files are not checked
+respect_gitignore = true          # skip files git ignores (see "Files git ignores")
 exclude = ["**/node_modules/**", "**/target/**", "**/.git/**", "**/*.min.js", ...]
 include = []                      # empty means every file
 allow_patterns = ['^TICKET-\d+$'] # extra regexes for comment text that may pass
@@ -272,7 +283,7 @@ Shebangs (line 1), encoding declarations, Copyright / SPDX headers, `eslint-*`, 
 
 | Command | What it does |
 | :- | :- |
-| `ai-cant-comment check [PATH...]` | List every comment under the paths (the current directory by default), for audits |
+| `ai-cant-comment check [PATH...]` | List every comment under the paths (the current directory by default), for audits. Files git ignores are skipped unless named |
 | `--format text\|json` / `-v` | Output format. `-v` also shows allowed comments and why |
 | `ai-cant-comment init [--managed]` | Write the config and add the hooks to `~/.claude/settings.json` (or to managed settings) |
 | `ai-cant-comment doctor` | Check the setup: the config, whether it is on here, the hooks and the grant store |
@@ -297,7 +308,7 @@ For a Claude Code Edit, the edit is applied to the content on disk and the predi
 cargo test --release
 ```
 
-What they cover: detection in 22 languages (no false hits on tricky symbols inside strings, regexes, raw strings, template strings, f-strings, heredocs and JSX, including 21 hard cases), docstring and doc comment settings, directives, blocking Write / Edit / MultiEdit / NotebookEdit (rewording an existing comment counts as new, moving one doesn't, files outside the project are checked too), protected files and shell escape hatches, grants limited to the turn, the session and paths, grant expiry, ignoring tokens in pasted text, the `Stop` check (shell writes, new files, deleted and moved comments, excluded directories, grants, the next turn's starting point, the `max_scan_files` notice, never looping), **every hook in a plain directory with no repository and no `git` on `PATH`**, `init` writing only user-level files, refusing `ConfigChange`, the config file being the only config (a file in the project changes nothing, a broken config fails closed), scoping with `skip_repos` / `only_repos` / `enabled`, `dotfiles` exports (both layouts, idempotent, no machine-specific paths, templates never overwritten), protection of the config, the Claude settings and their symlink targets or chezmoi sources, refusing grants in a session started by another agent (by its parent processes and by the environment it was started with) while accepting them in one a person started, the shell guard against starting agent CLIs, the shell guard refusing real writes, removals and overrides while ignoring protected names that are only text (issue bodies, heredocs, commit messages, reads), and `doctor` reporting whether the Bash sandbox protects the grant store.
+What they cover: detection in 22 languages (no false hits on tricky symbols inside strings, regexes, raw strings, template strings, f-strings, heredocs and JSX, including 21 hard cases), docstring and doc comment settings, directives, blocking Write / Edit / MultiEdit / NotebookEdit (rewording an existing comment counts as new, moving one doesn't, files outside the project are checked too), protected files and shell escape hatches, grants limited to the turn, the session and paths, grant expiry, ignoring tokens in pasted text, the `Stop` check (shell writes, new files, deleted and moved comments, excluded directories, grants, the next turn's starting point, the `max_scan_files` notice, never looping), skipping files git ignores (nested and negated `.gitignore` rules, `.git/info/exclude`, also from a linked worktree, the default global excludes file and `core.excludesFile`, a project inside a repository, files not on disk yet, protected files staying protected, paths named to `check`, nothing ignored outside a repository, and `respect_gitignore = false`), **every hook in a plain directory with no repository and no `git` on `PATH`**, `init` writing only user-level files, refusing `ConfigChange`, the config file being the only config (a file in the project changes nothing, a broken config fails closed), scoping with `skip_repos` / `only_repos` / `enabled`, `dotfiles` exports (both layouts, idempotent, no machine-specific paths, templates never overwritten), protection of the config, the Claude settings and their symlink targets or chezmoi sources, refusing grants in a session started by another agent (by its parent processes and by the environment it was started with) while accepting them in one a person started, the shell guard against starting agent CLIs, the shell guard refusing real writes, removals and overrides while ignoring protected names that are only text (issue bodies, heredocs, commit messages, reads), and `doctor` reporting whether the Bash sandbox protects the grant store.
 
 The Nix flake also checks that the hook definitions in `nix/generated.nix` match what the CLI prints (`nix flake check`).
 
