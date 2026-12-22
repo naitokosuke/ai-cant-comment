@@ -24,6 +24,7 @@ pub struct RawConfig {
     pub grant_ttl_minutes: u64,
     pub protected_paths: Vec<String>,
     pub guard_shell: bool,
+    pub respect_gitignore: bool,
     pub max_file_bytes: usize,
     pub max_scan_files: usize,
 }
@@ -46,6 +47,7 @@ pub struct PartialConfig {
     pub grant_ttl_minutes: Option<u64>,
     pub protected_paths: Option<Vec<String>>,
     pub guard_shell: Option<bool>,
+    pub respect_gitignore: Option<bool>,
     pub max_file_bytes: Option<usize>,
     pub max_scan_files: Option<usize>,
 }
@@ -90,6 +92,9 @@ impl RawConfig {
         union(&mut self.protected_paths, p.protected_paths);
         if let Some(v) = p.guard_shell {
             self.guard_shell = v;
+        }
+        if let Some(v) = p.respect_gitignore {
+            self.respect_gitignore = v;
         }
         if let Some(v) = p.max_file_bytes {
             self.max_file_bytes = v;
@@ -136,6 +141,7 @@ impl Default for RawConfig {
             grant_ttl_minutes: 120,
             protected_paths: vec![],
             guard_shell: true,
+            respect_gitignore: true,
             max_file_bytes: 2_000_000,
             max_scan_files: 20_000,
         }
@@ -153,6 +159,7 @@ pub fn self_protected() -> Vec<String> {
     ]
 }
 
+#[derive(Clone)]
 pub struct Pragma {
     pub name: &'static str,
     pub re: Regex,
@@ -250,6 +257,7 @@ pub fn default_pragmas() -> Result<Vec<Pragma>, regex::Error> {
     .collect()
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub raw: RawConfig,
     include: Option<GlobSet>,

@@ -54,41 +54,28 @@ fn may_hold_code(cfg: &Config, key: &Path) -> bool {
 
 fn walk(cfg: &Config, root: &Path) -> (Vec<Walked>, bool) {
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+    for e in crate::ignored::walk(cfg, root, root, false).flatten() {
+        if !e.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let key = config::key(root, e.path());
+        if !cfg.is_checked(&key) || !may_hold_code(cfg, &key) {
+            continue;
+        }
+        let Some(st) = e.metadata().ok().as_ref().and_then(stamp) else {
             continue;
         };
-        for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else {
-                continue;
-            };
-            let abs = e.path();
-            let key = config::key(root, &abs);
-            if ft.is_dir() {
-                if !cfg.is_excluded_dir(&key) {
-                    stack.push(abs);
-                }
-                continue;
-            }
-            if !ft.is_file() || !cfg.is_checked(&key) || !may_hold_code(cfg, &key) {
-                continue;
-            }
-            let Some(st) = e.metadata().ok().as_ref().and_then(stamp) else {
-                continue;
-            };
-            if usize::try_from(st.size).map_or(true, |n| n > cfg.raw.max_file_bytes) {
-                continue;
-            }
-            if out.len() >= cfg.raw.max_scan_files {
-                return (out, false);
-            }
-            out.push(Walked {
-                key,
-                abs,
-                stamp: st,
-            });
+        if usize::try_from(st.size).map_or(true, |n| n > cfg.raw.max_file_bytes) {
+            continue;
         }
+        if out.len() >= cfg.raw.max_scan_files {
+            return (out, false);
+        }
+        out.push(Walked {
+            key,
+            abs: e.into_path(),
+            stamp: st,
+        });
     }
     (out, true)
 }

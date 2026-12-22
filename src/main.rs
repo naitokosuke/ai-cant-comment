@@ -5,6 +5,7 @@ mod config;
 mod extract;
 mod guard;
 mod hook;
+mod ignored;
 mod lang;
 mod lex;
 mod protect;

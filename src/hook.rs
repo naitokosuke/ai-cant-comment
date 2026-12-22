@@ -85,6 +85,7 @@ fn apply_edit(content: &str, old: &str, new: &str, all: bool) -> Option<String> 
 struct PlannedWrite {
     raw: PathBuf,
     path: PathBuf,
+    target: PathBuf,
     old: Option<String>,
     new: String,
 }
@@ -107,6 +108,7 @@ fn plan_write(tool: &str, ti: &Value, cwd: &Path) -> Option<PlannedWrite> {
         return Some(PlannedWrite {
             raw: raw.with_extension("py"),
             path: path.with_extension("py"),
+            target: path,
             old: Some(old),
             new,
         });
@@ -121,6 +123,7 @@ fn plan_write(tool: &str, ti: &Value, cwd: &Path) -> Option<PlannedWrite> {
     };
     Some(PlannedWrite {
         raw,
+        target: path.clone(),
         path,
         old: change.old,
         new: change.new,
@@ -258,7 +261,7 @@ Do not edit it or work around this. If a change is needed, ask the user to make 
             t.display()
         )));
     }
-    if !on {
+    if !on || crate::ignored::is_ignored(&cfg, &root, &plan.target) {
         return Ok(Outcome::Allow(None));
     }
 

@@ -34,11 +34,13 @@ struct Env {
 
 fn isolate(c: &mut Command, home: &Path) {
     c.env("HOME", home);
+    c.env("GIT_CONFIG_SYSTEM", home.join("no-system-gitconfig"));
     for v in [
         "XDG_CONFIG_HOME",
         "XDG_STATE_HOME",
         "CLAUDE_CONFIG_DIR",
         "CLAUDE_PROJECT_DIR",
+        "GIT_CONFIG_GLOBAL",
     ] {
         c.env_remove(v);
     }
@@ -1401,4 +1403,169 @@ fn doctor_reports_whether_the_sandbox_keeps_agent_shells_out_of_the_grant_store(
         doc.contains("grant store vs agent shells: protected"),
         "{doc}"
     );
+}
+
+fn checked_files(env: &Env, args: &[&str]) -> Vec<String> {
+    let (_, v) = env.check_json(args);
+    let mut files: Vec<String> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().to_owned())
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+#[test]
+fn files_that_git_ignores_are_not_checked() {
+    let env = Env::new();
+    let dep = ".cargo-home/registry/src/index/anstyle-query-1.1.5/src/lib.rs";
+    env.write(".gitignore", ".cargo-home/\n*.gen.ts\n!keep.gen.ts\n");
+    env.write(
+        dep,
+        "// a comment the crate's author wrote\npub fn f() {}\n",
+    );
+    env.write("src/main.rs", "fn main() {} // the agent's\n");
+    env.write("api.gen.ts", "// generated\n");
+    env.write("keep.gen.ts", "// re-included\n");
+    env.write("sub/.gitignore", "local.rs\n");
+    env.write("sub/local.rs", "// nested gitignore\n");
+    env.write("sub/kept.rs", "// kept\n");
+    env.write("notes.py", "# info/exclude\n");
+    env.write("scratch.go", "// global excludes file\n");
+    env.write("mine.py", "# core.excludesFile\n");
+    let all = [
+        dep,
+        "api.gen.ts",
+        "keep.gen.ts",
+        "mine.py",
+        "notes.py",
+        "scratch.go",
+        "src/main.rs",
+        "sub/kept.rs",
+        "sub/local.rs",
+    ];
+    write_abs(&env.home().join(".config/git/ignore"), "scratch.go\n");
+    assert_eq!(
+        checked_files(&env, &[]),
+        all,
+        "outside a repository .gitignore means nothing, so every file is checked"
+    );
+
+    env.write(".git/info/exclude", "notes.py\n");
+    assert_eq!(
+        checked_files(&env, &[]),
+        ["keep.gen.ts", "mine.py", "src/main.rs", "sub/kept.rs"],
+        ".gitignore (nested and negated), .git/info/exclude and the default global excludes file"
+    );
+    write_abs(
+        &env.home().join(".gitconfig"),
+        "[user]\n\tname = someone\n[core]\n\texcludesFile = ~/my-global-ignore\n",
+    );
+    write_abs(&env.home().join("my-global-ignore"), "mine.py\n");
+    assert_eq!(
+        checked_files(&env, &[]),
+        ["keep.gen.ts", "scratch.go", "src/main.rs", "sub/kept.rs"],
+        "core.excludesFile replaces ~/.config/git/ignore, as in git"
+    );
+    assert_eq!(
+        checked_files(&env, &[dep, "src"]),
+        [dep, "src/main.rs"],
+        "a path given to check by name is checked anyway"
+    );
+
+    let o = pre(
+        &env,
+        "Write",
+        &json!({"file_path": env.root().join(dep), "content": "// changed upstream\npub fn f() {}\n"}),
+        "s",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let o = pre(
+        &env,
+        "Write",
+        &json!({"file_path": env.root().join(".cargo-home/new/dir/x.rs"), "content": "// not on disk yet\n"}),
+        "s",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let o = pre(
+        &env,
+        "Edit",
+        &json!({"file_path": env.root().join("src/main.rs"), "old_string": "fn main() {}", "new_string": "fn main() {} /* new */"}),
+        "s",
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
+    env.write(".git/info/exclude", "notes.py\n.claude/\n");
+    let o = pre(
+        &env,
+        "Write",
+        &json!({"file_path": env.root().join(".claude/settings.json"), "content": "{}"}),
+        "s",
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "protected files stay protected when git ignores them: {}",
+        out(&o)
+    );
+
+    prompt(&env, "remove the worktree", "s");
+    env.write(
+        ".cargo-home/registry/src/index/anyhow-1.0.100/src/lib.rs",
+        "// fetched by cargo during the turn\n",
+    );
+    env.write(dep, "// updated by cargo\npub fn f() {}\n");
+    let o = stop(&env, "s");
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    env.write("sub/kept.rs", "// kept\n// added through the shell\n");
+    let o = stop(&env, "s");
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
+    assert!(out(&o).contains("added through the shell"), "{}", out(&o));
+    assert!(!out(&o).contains("cargo"), "{}", out(&o));
+    env.write("sub/kept.rs", "// kept\n");
+
+    let sub = json!({"session_id": "p", "cwd": env.root().join("src"), "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": env.root().join("src/out.gen.ts"), "content": "// generated\n"}});
+    let o = env.hook("pre-tool-use", &sub);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "the repository's .gitignore applies when the project is a subdirectory: {}",
+        out(&o)
+    );
+
+    std::fs::remove_dir_all(
+        env.root()
+            .join(".cargo-home/registry/src/index/anyhow-1.0.100"),
+    )
+    .unwrap();
+    env.global("respect_gitignore = false\n");
+    assert_eq!(
+        checked_files(&env, &[]),
+        all,
+        "respect_gitignore = false checks them again"
+    );
+    let o = pre(
+        &env,
+        "Write",
+        &json!({"file_path": env.root().join(dep), "content": "// changed upstream\npub fn f() {}\n"}),
+        "s",
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", out(&o));
+}
+
+#[test]
+fn a_linked_worktree_reads_info_exclude_from_the_main_repository() {
+    let env = Env::new();
+    let main = env.home().join("repo");
+    write_abs(&main.join(".git/info/exclude"), "local.rs\n");
+    write_abs(&main.join(".git/worktrees/wt/commondir"), "../..\n");
+    env.write(
+        ".git",
+        &format!("gitdir: {}\n", main.join(".git/worktrees/wt").display()),
+    );
+    env.write("local.rs", "// only on this machine\n");
+    env.write("lib.rs", "// shared\n");
+    assert_eq!(checked_files(&env, &[]), ["lib.rs"]);
 }
