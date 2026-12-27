@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod extract;
 mod guard;
+mod history;
 mod hook;
 mod ignored;
 mod lang;
