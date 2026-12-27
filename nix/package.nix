@@ -1,6 +1,7 @@
 {
   lib,
   rustPlatform,
+  gitMinimal,
 }:
 let
   cargo = lib.importTOML ../Cargo.toml;
@@ -22,6 +23,8 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+
+  nativeCheckInputs = [ gitMinimal ];
 
   meta = {
     inherit (cargo.package) description;

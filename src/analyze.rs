@@ -108,3 +108,10 @@ pub fn classify(cfg: &Config, rel: &Path, lang: Lang, c: &Comment) -> Finding {
 pub fn all_comments(cfg: &Config, rel: &Path, src: &str) -> Vec<Finding> {
     analyze(cfg, rel, None, src)
 }
+
+pub fn violations(cfg: &Config, rel: &Path, src: &str) -> Vec<Finding> {
+    all_comments(cfg, rel, src)
+        .into_iter()
+        .filter(Finding::is_violation)
+        .collect()
+}

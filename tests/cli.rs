@@ -1569,3 +1569,299 @@ fn a_linked_worktree_reads_info_exclude_from_the_main_repository() {
     env.write("lib.rs", "// shared\n");
     assert_eq!(checked_files(&env, &[]), ["lib.rs"]);
 }
+
+const LONG_AGO: &str = "2026-01-01T00:00:00Z";
+
+struct Repo {
+    dir: PathBuf,
+    date: Option<&'static str>,
+}
+
+impl Repo {
+    fn try_git(&self, args: &[&str]) -> Output {
+        let mut c = Command::new(which("git").unwrap());
+        c.args(args)
+            .current_dir(&self.dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_EDITOR", "true");
+        for who in ["AUTHOR", "COMMITTER"] {
+            c.env(format!("GIT_{who}_NAME"), "Someone")
+                .env(format!("GIT_{who}_EMAIL"), "someone@example.com");
+            if let Some(date) = self.date {
+                c.env(format!("GIT_{who}_DATE"), date);
+            }
+        }
+        c.output().unwrap()
+    }
+
+    fn git(&self, args: &[&str]) {
+        let o = self.try_git(args);
+        assert!(o.status.success(), "git {args:?}: {}", out(&o));
+    }
+
+    fn commit(&self, file: &str, content: &str) {
+        write_abs(&self.dir.join(file), content);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", file]);
+    }
+
+    fn clone_to(&self, dir: PathBuf) -> Repo {
+        self.git(&["clone", "-q", ".", dir.to_str().unwrap()]);
+        Repo { dir, date: None }
+    }
+}
+
+struct Turn {
+    env: Env,
+    origin: Repo,
+    here: Repo,
+}
+
+impl Turn {
+    fn start(before: impl Fn(&Repo)) -> Turn {
+        let env = Env::new();
+        let origin = Repo {
+            dir: env.home().join("origin"),
+            date: Some(LONG_AGO),
+        };
+        std::fs::create_dir_all(&origin.dir).unwrap();
+        origin.git(&["init", "-q", "-b", "main"]);
+        origin.commit("a.rs", "// on main\nfn a() {}\n");
+        origin.git(&["switch", "-q", "-c", "side"]);
+        origin.commit("b.rs", "// on side\nfn b() {}\n");
+        origin.git(&["switch", "-q", "main"]);
+        origin.commit("c.rs", "// also on main\nfn c() {}\n");
+        let mut here = origin.clone_to(env.root());
+        here.date = Some(LONG_AGO);
+        before(&here);
+        here.date = None;
+        prompt(&env, "go on", "s");
+        Turn { env, origin, here }
+    }
+
+    fn passes(&self, why: &str) {
+        let o = stop(&self.env, "s");
+        assert_eq!(o.status.code(), Some(0), "{why}: {}", out(&o));
+    }
+
+    fn blocks(&self, comments: &[&str], why: &str) {
+        let o = stop(&self.env, "s");
+        assert_eq!(o.status.code(), Some(2), "{why}: {}", out(&o));
+        let report = out(&o);
+        let count = format!("adds {} new comment(s)", comments.len());
+        assert!(report.contains(&count), "{why}: {report}");
+        for c in comments {
+            assert!(report.contains(c), "{why}: {report}");
+        }
+    }
+}
+
+#[test]
+fn comments_from_a_clone_a_switch_or_a_merge_are_not_new() {
+    let t = Turn::start(|_| {});
+    t.origin.clone_to(t.env.root().join("cloned"));
+    t.passes("a clone inside the project");
+    std::fs::rename(
+        t.env.root().join("cloned/a.rs"),
+        t.env.root().join("cloned/moved.rs"),
+    )
+    .unwrap();
+    t.passes("a file moved after the clone");
+
+    let t = Turn::start(|_| {});
+    t.here.git(&["switch", "-q", "side"]);
+    t.passes("another branch");
+    t.here.git(&["switch", "-q", "--detach", "origin/main~1"]);
+    t.passes("another commit");
+
+    let t = Turn::start(|_| {});
+    t.here.git(&["merge", "-q", "-m", "merge", "origin/side"]);
+    t.passes("a merge commit");
+
+    let t = Turn::start(|_| {});
+    t.here.git(&["merge", "-q", "--no-commit", "origin/side"]);
+    t.passes("a merge that isn't committed yet");
+
+    let t = Turn::start(|_| {});
+    t.here
+        .git(&["worktree", "add", "-q", "--detach", "wt", "origin/side"]);
+    t.passes("a linked worktree inside the project");
+}
+
+#[test]
+fn comments_committed_elsewhere_during_the_turn_are_not_new() {
+    let mut t = Turn::start(|_| {});
+    t.origin.date = None;
+    t.origin.commit("d.rs", "// pushed meanwhile\nfn d() {}\n");
+    t.here.git(&["pull", "-q"]);
+    t.passes("a fast-forward pull");
+
+    t.origin.git(&["switch", "-q", "--detach"]);
+    t.origin.commit("e.rs", "// in a pull request\nfn e() {}\n");
+    t.origin.git(&["update-ref", "refs/pull/1/head", "HEAD"]);
+    t.here.git(&["fetch", "-q", "origin", "pull/1/head"]);
+    t.here
+        .git(&["merge", "-q", "--no-ff", "-m", "merge", "FETCH_HEAD"]);
+    t.passes("a pull request without a branch");
+}
+
+#[test]
+fn comments_that_git_restores_from_history_are_not_new() {
+    let t = Turn::start(|r| {
+        r.git(&["switch", "-q", "-c", "topic", "HEAD~1"]);
+        r.commit("t.rs", "// on topic\nfn t() {}\n");
+        r.git(&["switch", "-q", "main"]);
+    });
+    t.here.git(&["switch", "-q", "topic"]);
+    t.here.git(&["rebase", "-q", "main"]);
+    t.passes("a rebase");
+    t.here.git(&["cherry-pick", "origin/side"]);
+    t.passes("a cherry-pick");
+    t.here.git(&["restore", "--source=origin/side", "b.rs"]);
+    t.passes("a restored file");
+
+    let t = Turn::start(|r| r.commit("a.rs", "fn a() {}\n"));
+    t.here.git(&["revert", "--no-edit", "HEAD"]);
+    t.passes("a revert that brings a comment back");
+
+    let t = Turn::start(|r| {
+        write_abs(&r.dir.join("a.rs"), "// set aside\nfn a() {}\n");
+        r.git(&["stash", "-q"]);
+    });
+    t.here.git(&["stash", "apply", "-q"]);
+    t.passes("a stash from an earlier turn");
+}
+
+#[test]
+fn the_same_comment_on_both_sides_of_a_merge_is_not_new() {
+    let t = Turn::start(|r| {
+        r.commit("n.rs", "fn n() {\n    1;\n    2;\n    3;\n    4;\n}\n");
+        r.git(&["switch", "-q", "-c", "end"]);
+        r.commit(
+            "n.rs",
+            "fn n() {\n    1;\n    2;\n    3;\n    4;\n    // same\n}\n",
+        );
+        r.git(&["switch", "-q", "main"]);
+        r.commit(
+            "n.rs",
+            "fn n() {\n    // same\n    1;\n    2;\n    3;\n    4;\n}\n",
+        );
+    });
+    t.here.git(&["merge", "-q", "-m", "merge", "end"]);
+    t.passes("one from each side");
+    t.here
+        .commit("n.rs", "// same\n// same\n// same\nfn n() {}\n");
+    t.blocks(&["same"], "a third one is the agent's");
+}
+
+#[test]
+fn comments_the_agent_commits_itself_are_still_caught() {
+    let shell = "// by the agent\nfn s() {}\n";
+
+    let t = Turn::start(|_| {});
+    t.here.commit("s.rs", shell);
+    t.blocks(&["by the agent"], "committed");
+    t.here.commit("other.rs", "fn other() {}\n");
+    t.blocks(&["by the agent"], "with another commit on top");
+    t.here.git(&["switch", "-q", "-c", "copy", "main~2"]);
+    t.here.git(&["cherry-pick", "main~1"]);
+    t.blocks(&["by the agent"], "cherry-picked to another branch");
+
+    let t = Turn::start(|_| {});
+    write_abs(&t.here.dir.join("s.rs"), shell);
+    t.here.git(&["add", "-A"]);
+    t.here.git(&["commit", "-q", "--amend", "--no-edit"]);
+    t.blocks(&["by the agent"], "amended into a commit from before");
+    t.here.git(&["rebase", "-q", "origin/side"]);
+    t.blocks(&["by the agent"], "and rebased");
+
+    let t = Turn::start(|_| {});
+    write_abs(&t.here.dir.join("s.rs"), shell);
+    t.here.git(&["add", "-A"]);
+    t.here.git(&["stash", "-q"]);
+    t.here.git(&["stash", "apply", "-q"]);
+    t.blocks(&["by the agent"], "stashed and applied");
+
+    let t = Turn::start(|_| {});
+    let new = Repo {
+        dir: t.env.root().join("new"),
+        date: None,
+    };
+    std::fs::create_dir_all(&new.dir).unwrap();
+    new.git(&["init", "-q", "-b", "main"]);
+    new.commit("s.rs", shell);
+    t.blocks(&["by the agent"], "in a repository the agent made");
+}
+
+#[test]
+fn comments_the_agent_adds_to_what_git_brought_in_are_still_caught() {
+    let t = Turn::start(|_| {});
+    let cloned = t.origin.clone_to(t.env.root().join("cloned"));
+    write_abs(
+        &cloned.dir.join("a.rs"),
+        "// on main\n// on main\n// by the agent\nfn a() {}\n",
+    );
+    t.blocks(&["on main", "by the agent"], "written over a clone");
+    cloned.git(&["commit", "-q", "-a", "-m", "a"]);
+    t.blocks(&["on main", "by the agent"], "and committed there");
+
+    let t = Turn::start(|r| {
+        r.commit("a.rs", "// on main\nfn ours() {}\n");
+        r.git(&["switch", "-q", "-c", "theirs", "origin/main"]);
+        r.commit("a.rs", "// on main\nfn theirs() {}\n");
+        r.git(&["switch", "-q", "main"]);
+    });
+    assert!(!t.here.try_git(&["merge", "theirs"]).status.success());
+    t.here
+        .commit("a.rs", "// on main\n// by the agent\nfn both() {}\n");
+    t.blocks(&["by the agent"], "written into a merge resolution");
+}
+
+#[test]
+fn comments_the_agent_gets_back_through_a_squash_merge_are_still_caught() {
+    let mut t = Turn::start(|_| {});
+    t.here.git(&["switch", "-q", "-c", "feature"]);
+    t.here.commit("s.rs", "// by the agent\nfn s() {}\n");
+    t.here.git(&["push", "-q", "origin", "feature"]);
+    t.origin.date = None;
+    t.origin.git(&["merge", "-q", "--squash", "feature"]);
+    t.origin.git(&["commit", "-q", "-m", "feature (#1)"]);
+    t.here.git(&["switch", "-q", "main"]);
+    t.here.git(&["branch", "-q", "-D", "feature"]);
+    t.here.git(&["pull", "-q"]);
+    t.blocks(&["by the agent"], "squash-merged and pulled");
+}
+
+#[test]
+fn without_git_a_repository_is_an_ordinary_directory() {
+    let mut t = Turn::start(|_| {});
+    t.here.git(&["switch", "-q", "side"]);
+    t.env.path = Env::without_git().path;
+    t.blocks(&["on side"], "nothing can tell where the comment is from");
+}
+
+#[test]
+fn the_repository_config_cannot_make_the_stop_hook_run_a_program() {
+    let t = Turn::start(|_| {});
+    let ran = t.env.home().join("ran");
+    let program = t.env.home().join("program");
+    write_abs(&program, &format!("#!/bin/sh\ntouch {}\n", ran.display()));
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    t.here.git(&["switch", "-q", "side"]);
+    t.here.commit("s.rs", "// by the agent\nfn s() {}\n");
+    for key in [
+        "core.fsmonitor",
+        "core.pager",
+        "core.sshCommand",
+        "diff.external",
+        "gpg.program",
+        "pager.log",
+    ] {
+        t.here.git(&["config", key, program.to_str().unwrap()]);
+    }
+    t.here.git(&["config", "log.showSignature", "true"]);
+    symlink(&program, &t.here.dir.join(".git/hooks/post-index-change"));
+    t.blocks(&["by the agent"], "with a hostile repository config");
+    assert!(!ran.exists());
+}
